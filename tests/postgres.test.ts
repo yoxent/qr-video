@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { PGlite } from '@electric-sql/pglite'
-import apiFunction from '../api/index'
+import apiFunction from '../src/worker/vercel-entry'
 import type { Experience, PublicExperience, TargetQuality } from '../src/shared/types'
 import type { Env } from '../src/worker/auth'
 import { createHandler } from '../src/worker/handler'
@@ -172,13 +172,26 @@ test('Vercel path stores rows and files in Postgres and serves published data', 
 })
 
 test('Vercel function entry answers health and reports setup without configuration', async () => {
-  const keys = ['DATABASE_URL', 'APP_ORIGIN', 'FREEBUFF_CLIENT_ID', 'PUBLIC_BASE_URL'] as const
+  const keys = ['DATABASE_URL', 'APP_ORIGIN', 'FREEBUFF_CLIENT_ID'] as const
   const saved = keys.map((key) => process.env[key])
   for (const key of keys) delete process.env[key]
   try {
     const health = await apiFunction.fetch(new Request('https://cards.example.test/api/health'))
     expect(health.status).toBe(200)
     expect(await health.json()).toEqual({ ok: true })
+
+    const readiness = await apiFunction.fetch(
+      new Request('https://cards.example.test/api/health/readiness'),
+    )
+    expect(readiness.status).toBe(200)
+    expect(await readiness.json()).toEqual({
+      ok: false,
+      demo: true,
+      mux: false,
+      database: false,
+      storage: false,
+      mode: 'setup',
+    })
 
     const session = await apiFunction.fetch(new Request('https://cards.example.test/api/session'))
     expect(await session.json()).toMatchObject({

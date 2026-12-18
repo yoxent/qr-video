@@ -131,6 +131,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
+function sessionMode(request: Request, env: Env): 'local' | 'freebuff' | 'setup' {
+  return isLocalPreview(request, env)
+    ? 'local'
+    : env.FREEBUFF_CLIENT_ID && env.APP_ORIGIN
+      ? 'freebuff'
+      : 'setup'
+}
+
 export function createApp(authenticate: Authenticate = currentUser) {
   const app = new Hono<AppContext>()
 
@@ -141,14 +149,24 @@ export function createApp(authenticate: Authenticate = currentUser) {
     await next()
   })
 
+  app.get('/api/health/readiness', (c) => {
+    const mux = muxConfigured(c.env)
+    const database = Boolean(c.env.DB)
+    const storage = Boolean(c.env.FILES)
+    return c.json({
+      ok: database && storage,
+      demo: !mux,
+      mux,
+      database,
+      storage,
+      mode: sessionMode(c.req.raw, c.env),
+    })
+  })
+
   app.get('/api/session', async (c) =>
     c.json({
       user: await authenticate(c.req.raw, c.env),
-      mode: isLocalPreview(c.req.raw, c.env)
-        ? 'local'
-        : c.env.FREEBUFF_CLIENT_ID && c.env.APP_ORIGIN
-          ? 'freebuff'
-          : 'setup',
+      mode: sessionMode(c.req.raw, c.env),
       database: Boolean(c.env.DB),
       storage: Boolean(c.env.FILES),
       mux: muxConfigured(c.env),

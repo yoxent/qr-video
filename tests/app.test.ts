@@ -119,6 +119,16 @@ test('unauthenticated data routes refuse access and public assets remain public'
   }
   expect(await (await call('/')).text()).toBe('public page')
   expect((await call('/api/health')).status).toBe(200)
+  const readiness = await call('/api/health/readiness')
+  expect(readiness.status).toBe(200)
+  expect(await readiness.json()).toMatchObject({
+    ok: true,
+    demo: true,
+    mux: false,
+    database: true,
+    storage: true,
+    mode: 'setup',
+  })
 
   const arPage = await call('/e/demo')
   expect(arPage.status).toBe(200)
@@ -612,6 +622,109 @@ test('rendered QR decodes to the exact public URL', () => {
     decodedPng.height,
   )
   expect(result?.data).toBe(url)
+})
+
+test('public links, target URLs, and QR payloads follow APP_ORIGIN only, including stored records', async () => {
+  const firstOrigin = 'https://first-origin.example.test'
+  const secondOrigin = 'https://second-origin.example.test'
+  const firstEnv: Env = { ...env, APP_ORIGIN: firstOrigin }
+  const secondEnv: Env = { ...env, APP_ORIGIN: secondOrigin }
+  const owner = 'origin-user'
+
+  const createdResponse = await callIn(
+    firstEnv,
+    '/api/experiences',
+    owner,
+    'POST',
+    {},
+    firstOrigin,
+  )
+  expect(createdResponse.status).toBe(201)
+  const created = ((await createdResponse.json()) as { experience: Experience }).experience
+  const id = created.id
+  expect(
+    (
+      await callIn(firstEnv, `/api/experiences/${id}/demo-video`, owner, 'POST', undefined, firstOrigin)
+    ).status,
+  ).toBe(200)
+  expect(
+    (
+      await callIn(
+        firstEnv,
+        `/api/experiences/${id}/source`,
+        owner,
+        'POST',
+        { kind: 'image', dataUrl: jpegDataUrl },
+        firstOrigin,
+      )
+    ).status,
+  ).toBe(200)
+  expect(
+    (
+      await callIn(
+        firstEnv,
+        `/api/experiences/${id}/target`,
+        owner,
+        'PUT',
+        { crop, quality: goodQuality, luminanceDataUrl: jpegDataUrl },
+        firstOrigin,
+      )
+    ).status,
+  ).toBe(200)
+  const publishedResponse = await callIn(
+    firstEnv,
+    `/api/experiences/${id}/publish`,
+    owner,
+    'POST',
+    undefined,
+    firstOrigin,
+  )
+  expect(publishedResponse.status).toBe(200)
+  const published = ((await publishedResponse.json()) as { experience: Experience }).experience
+  const slug = published.slug!
+  expect(published.publicUrl).toBe(`${firstOrigin}/e/${slug}`)
+
+  // The studio session and the demo-card QR both read this same base URL.
+  const sessionResponse = await callIn(firstEnv, '/api/session', owner, 'GET', undefined, firstOrigin)
+  const session = (await sessionResponse.json()) as { publicBaseUrl: string }
+  expect(session.publicBaseUrl).toBe(firstOrigin)
+  const demoQr = makeQrMatrix(`${session.publicBaseUrl}/e/demo`)
+  const size = 512
+  const demoPng = new PNG({ width: size, height: size })
+  demoPng.data = Buffer.from(rasterizeQr(demoQr, size))
+  const demoDecoded = PNG.sync.read(PNG.sync.write(demoPng))
+  expect(
+    jsQR(new Uint8ClampedArray(demoDecoded.data), demoDecoded.width, demoDecoded.height)?.data,
+  ).toBe(`${firstOrigin}/e/demo`)
+
+  // The stored record holds no origin, so the same published project adopts a new one.
+  const fetched = await callIn(secondEnv, `/api/experiences/${id}`, owner, 'GET', undefined, secondOrigin)
+  expect(((await fetched.json()) as { experience: Experience }).experience.publicUrl).toBe(
+    `${secondOrigin}/e/${slug}`,
+  )
+  const publicResponse = await callIn(
+    secondEnv,
+    `/api/public/experiences/${slug}`,
+    undefined,
+    'GET',
+    undefined,
+    secondOrigin,
+  )
+  expect(publicResponse.status).toBe(200)
+  const publicBody = (await publicResponse.json()) as { experience: PublicExperience }
+  expect(publicBody.experience.target.imagePath).toBe(
+    `${secondOrigin}/api/public/experiences/${slug}/target.jpg`,
+  )
+  const link = `${secondOrigin}/e/${slug}`
+  const matrix = makeQrMatrix(link)
+  const png = new PNG({ width: size, height: size })
+  png.data = Buffer.from(rasterizeQr(matrix, size))
+  const decoded = PNG.sync.read(PNG.sync.write(png))
+  expect(jsQR(new Uint8ClampedArray(decoded.data), decoded.width, decoded.height)?.data).toBe(link)
+
+  expect(
+    (await callIn(firstEnv, `/api/experiences/${id}`, owner, 'DELETE', undefined, firstOrigin)).status,
+  ).toBe(200)
 })
 
 test('trackability blocks flat images, warns on weak ones and passes detailed ones', () => {
