@@ -514,7 +514,6 @@ async function loadVideo(url: string): Promise<HTMLVideoElement> {
     el.addEventListener('loadedmetadata', done, { once: true })
     el.addEventListener('error', fail, { once: true })
   })
-  el.load()
   return el
 }
 
