@@ -1,5 +1,4 @@
 // src/worker/app.ts
-import { isSameOriginRequest } from "@freebuff/auth";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 
@@ -73,45 +72,50 @@ var DEMO_EXPERIENCE = {
 };
 
 // src/worker/auth.ts
-import { createFreebuffAuth } from "@freebuff/auth";
 var LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
-function isLocalPreview(request, env) {
-  return !env.FREEBUFF_CLIENT_ID && !env.APP_ORIGIN && LOOPBACK.has(new URL(request.url).hostname);
+function normalizeEmail(value) {
+  return value.trim().toLowerCase();
 }
-var cached;
-function getAuth(env) {
-  if (!env.FREEBUFF_CLIENT_ID || !env.APP_ORIGIN)
-    return null;
-  const origin = new URL(env.APP_ORIGIN);
-  const key = JSON.stringify([
-    env.FREEBUFF_CLIENT_ID,
-    env.FREEBUFF_ISSUER,
-    env.APP_ORIGIN
-  ]);
-  if (cached?.key !== key) {
-    cached = {
-      key,
-      auth: createFreebuffAuth({
-        clientId: env.FREEBUFF_CLIENT_ID,
-        issuer: env.FREEBUFF_ISSUER || undefined,
-        baseUrl: env.APP_ORIGIN,
-        allowInsecureLocalhost: origin.protocol === "http:" && LOOPBACK.has(origin.hostname)
-      })
-    };
-  }
-  return cached.auth;
+function isLocalPreview(request, env) {
+  return !env.POSTGRES && LOOPBACK.has(new URL(request.url).hostname);
+}
+function authReady(env) {
+  return Boolean(env.AUTH && env.APP_ORIGIN && env.OWNER_EMAIL && env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET && env.BETTER_AUTH_SECRET);
+}
+function sessionMode(request, env) {
+  if (authReady(env))
+    return "google";
+  if (isLocalPreview(request, env))
+    return "local";
+  return "setup";
 }
 async function currentUser(request, env) {
-  const auth = getAuth(env);
-  if (auth)
-    return auth.getUser(request);
-  return isLocalPreview(request, env) ? { sub: "local-preview", name: "Local preview" } : null;
+  if (authReady(env)) {
+    const session = await env.AUTH.getSession(request);
+    const user = session?.user;
+    if (!user || !user.emailVerified)
+      return null;
+    if (normalizeEmail(user.email) !== normalizeEmail(env.OWNER_EMAIL))
+      return null;
+    return {
+      id: user.id,
+      name: user.name || undefined,
+      email: normalizeEmail(user.email)
+    };
+  }
+  if (isLocalPreview(request, env)) {
+    return { id: "local-preview", name: "Local preview" };
+  }
+  return null;
 }
 function appOrigin(request, env) {
   return env.APP_ORIGIN || (isLocalPreview(request, env) ? new URL(request.url).origin : null);
 }
 function publicBaseUrl(request, env) {
   return appOrigin(request, env) || new URL(request.url).origin;
+}
+function isSameOriginRequest(request, origin) {
+  return request.headers.get("origin") === origin;
 }
 
 // src/worker/db.ts
@@ -504,15 +508,33 @@ function buildTargetJson(row, meta, baseUrl) {
 function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
-function sessionMode(request, env) {
-  return isLocalPreview(request, env) ? "local" : env.FREEBUFF_CLIENT_ID && env.APP_ORIGIN ? "freebuff" : "setup";
-}
 function createApp(authenticate = currentUser) {
   const app = new Hono;
   app.get("/api/health", (c) => c.json({ ok: true }));
   app.use("/api/*", async (c, next) => {
     c.header("Cache-Control", "private, no-store");
     await next();
+  });
+  app.all("/api/auth/*", async (c) => {
+    const auth = c.env.AUTH;
+    if (!auth)
+      return c.json({ error: "Sign-in setup is unavailable." }, 503);
+    let response;
+    try {
+      response = await auth.handler(c.req.raw);
+    } catch (error) {
+      console.error("Auth handler failed", error instanceof Error ? error.message : error);
+      const origin = appOrigin(c.req.raw, c.env) ?? new URL(c.req.url).origin;
+      const location = new URL("/", origin);
+      location.searchParams.set("error", "auth_unavailable");
+      response = new Response(null, {
+        status: 302,
+        headers: { Location: location.toString() }
+      });
+    }
+    const headers = new Headers(response.headers);
+    headers.set("Cache-Control", "private, no-store");
+    return new Response(response.body, { status: response.status, headers });
   });
   app.get("/api/health/readiness", (c) => {
     const mux = muxConfigured(c.env);
@@ -674,7 +696,7 @@ function createApp(authenticate = currentUser) {
   app.use("/api/experiences", limitMiddleware);
   app.use("/api/experiences/*", limitMiddleware);
   app.get("/api/experiences", async (c) => {
-    const rows = await c.get("db").all(`SELECT ${EXPERIENCE_COLUMNS} FROM experiences WHERE owner_sub = ? ORDER BY updated_at DESC, id DESC LIMIT 100`, [c.get("user").sub]);
+    const rows = await c.get("db").all(`SELECT ${EXPERIENCE_COLUMNS} FROM experiences WHERE owner_sub = ? ORDER BY updated_at DESC, id DESC LIMIT 100`, [c.get("user").id]);
     return c.json({ experiences: rows.map((row) => experienceFor(c, row)) });
   });
   app.post("/api/experiences", async (c) => {
@@ -687,12 +709,12 @@ function createApp(authenticate = currentUser) {
     const title = typeof body.title === "string" && body.title.trim() ? body.title.trim() : "Untitled experience";
     const id = crypto.randomUUID();
     const now = Date.now();
-    await c.get("db").run(`INSERT INTO experiences (id, owner_sub, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`, [id, c.get("user").sub, title, now, now]);
-    const row = await getExperienceRow(c.get("db"), id, c.get("user").sub);
+    await c.get("db").run(`INSERT INTO experiences (id, owner_sub, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`, [id, c.get("user").id, title, now, now]);
+    const row = await getExperienceRow(c.get("db"), id, c.get("user").id);
     return c.json({ experience: experienceFor(c, row) }, 201);
   });
   app.get("/api/experiences/:id", async (c) => {
-    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").sub);
+    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     return row ? c.json({ experience: experienceFor(c, row) }) : c.json({ error: "Experience not found." }, 404);
   });
   app.patch("/api/experiences/:id", async (c) => {
@@ -750,7 +772,7 @@ function createApp(authenticate = currentUser) {
     if (!sets.length)
       return c.json({ error: "Nothing to update." }, 400);
     sets.push("updated_at = ?");
-    values.push(Date.now(), c.req.param("id"), c.get("user").sub);
+    values.push(Date.now(), c.req.param("id"), c.get("user").id);
     const row = await c.get("db").first(`UPDATE experiences SET ${sets.join(", ")} WHERE id = ? AND owner_sub = ? RETURNING ${EXPERIENCE_COLUMNS}`, values);
     return row ? c.json({ experience: experienceFor(c, row) }) : c.json({ error: "Experience not found." }, 404);
   });
@@ -760,7 +782,7 @@ function createApp(authenticate = currentUser) {
         error: "Video upload needs Mux keys. Add MUX_TOKEN_ID and MUX_TOKEN_SECRET to the server environment."
       }, 503);
     }
-    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").sub);
+    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
       return c.json({ error: "Experience not found." }, 404);
     const body = await c.req.json().catch(() => ({}));
@@ -792,7 +814,7 @@ function createApp(authenticate = currentUser) {
       c.get("files").delete(sourceKey(row.id)),
       c.get("files").delete(targetKey(row.id))
     ]);
-    const updated = await getExperienceRow(c.get("db"), row.id, c.get("user").sub);
+    const updated = await getExperienceRow(c.get("db"), row.id, c.get("user").id);
     return c.json({
       uploadUrl: upload.url,
       uploadId: upload.id,
@@ -800,7 +822,7 @@ function createApp(authenticate = currentUser) {
     });
   });
   app.post("/api/experiences/:id/demo-video", async (c) => {
-    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").sub);
+    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
       return c.json({ error: "Experience not found." }, 404);
     const now = Date.now();
@@ -827,18 +849,18 @@ function createApp(authenticate = currentUser) {
       c.get("files").delete(sourceKey(row.id)),
       c.get("files").delete(targetKey(row.id))
     ]);
-    const updated = await getExperienceRow(c.get("db"), row.id, c.get("user").sub);
+    const updated = await getExperienceRow(c.get("db"), row.id, c.get("user").id);
     return c.json({ experience: experienceFor(c, updated) });
   });
   app.get("/api/experiences/:id/video-status", async (c) => {
-    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").sub);
+    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
       return c.json({ error: "Experience not found." }, 404);
     const synced = row.video_provider === "mux" ? await syncExperienceVideo(c.env, c.get("db"), row.id) : row;
     return c.json({ experience: experienceFor(c, synced || row) });
   });
   app.post("/api/experiences/:id/source", async (c) => {
-    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").sub);
+    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
       return c.json({ error: "Experience not found." }, 404);
     const body = await c.req.json().catch(() => null);
@@ -903,11 +925,11 @@ function createApp(authenticate = currentUser) {
              target_meta = NULL, target_updated_at = NULL,
              status = CASE WHEN status = 'published' THEN 'draft' ELSE status END, updated_at = ?
          WHERE id = ?`, [kind, time, now, now, row.id]);
-    const updated = await getExperienceRow(c.get("db"), row.id, c.get("user").sub);
+    const updated = await getExperienceRow(c.get("db"), row.id, c.get("user").id);
     return c.json({ experience: experienceFor(c, updated) });
   });
   app.put("/api/experiences/:id/target", async (c) => {
-    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").sub);
+    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
       return c.json({ error: "Experience not found." }, 404);
     if (!row.source_kind)
@@ -944,11 +966,11 @@ function createApp(authenticate = currentUser) {
       now,
       row.id
     ]);
-    const updated = await getExperienceRow(c.get("db"), row.id, c.get("user").sub);
+    const updated = await getExperienceRow(c.get("db"), row.id, c.get("user").id);
     return c.json({ experience: experienceFor(c, updated) });
   });
   app.get("/api/experiences/:id/asset/:kind", async (c) => {
-    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").sub);
+    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
       return c.json({ error: "Experience not found." }, 404);
     const kind = c.req.param("kind");
@@ -965,7 +987,7 @@ function createApp(authenticate = currentUser) {
     });
   });
   app.post("/api/experiences/:id/publish", async (c) => {
-    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").sub);
+    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
       return c.json({ error: "Experience not found." }, 404);
     const meta = parseTargetMeta(row.target_meta);
@@ -995,11 +1017,11 @@ function createApp(authenticate = currentUser) {
       now,
       row.id
     ]);
-    const updated = await getExperienceRow(c.get("db"), row.id, c.get("user").sub);
+    const updated = await getExperienceRow(c.get("db"), row.id, c.get("user").id);
     return c.json({ experience: experienceFor(c, updated) });
   });
   app.post("/api/experiences/:id/disable", async (c) => {
-    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").sub);
+    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
       return c.json({ error: "Experience not found." }, 404);
     if (row.status !== "published") {
@@ -1009,11 +1031,11 @@ function createApp(authenticate = currentUser) {
       Date.now(),
       row.id
     ]);
-    const updated = await getExperienceRow(c.get("db"), row.id, c.get("user").sub);
+    const updated = await getExperienceRow(c.get("db"), row.id, c.get("user").id);
     return c.json({ experience: experienceFor(c, updated) });
   });
   app.delete("/api/experiences/:id", async (c) => {
-    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").sub);
+    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
       return c.json({ error: "Experience not found." }, 404);
     await Promise.all([
@@ -1022,7 +1044,7 @@ function createApp(authenticate = currentUser) {
     ]);
     if (row.mux_asset_id)
       await deleteMuxAsset(c.env, row.mux_asset_id);
-    await c.get("db").run("DELETE FROM experiences WHERE id = ? AND owner_sub = ?", [row.id, c.get("user").sub]);
+    await c.get("db").run("DELETE FROM experiences WHERE id = ? AND owner_sub = ?", [row.id, c.get("user").id]);
     return c.json({ ok: true });
   });
   app.notFound((c) => c.req.path === "/api" || c.req.path.startsWith("/api/") ? c.json({ error: "Endpoint not found." }, 404) : c.env.ASSETS ? c.env.ASSETS.fetch(c.req.raw) : c.text("Not found.", 404));
@@ -1038,11 +1060,9 @@ function createHandler(authenticate) {
   const app = createApp(authenticate);
   return async (request, env) => {
     try {
-      const handle = (req) => Promise.resolve(app.fetch(req, env));
-      const auth = getAuth(env);
-      return await (auth ? auth.wrap(handle)(request) : handle(request));
+      return await app.fetch(request, env);
     } catch {
-      return Response.json({ error: "Sign-in setup is unavailable. Please try again later." }, {
+      return Response.json({ error: "The app is unavailable. Please try again later." }, {
         status: 503,
         headers: { "Cache-Control": "private, no-store" }
       });
@@ -1051,7 +1071,69 @@ function createHandler(authenticate) {
 }
 
 // src/worker/vercel.ts
+import { attachDatabasePool } from "@vercel/functions";
 import { neon } from "@neondatabase/serverless";
+import { Pool } from "pg";
+
+// src/worker/betterauth.ts
+import { betterAuth } from "better-auth";
+function createAuthEngine(config) {
+  const ownerEmail = normalizeEmail(config.ownerEmail);
+  const auth = betterAuth({
+    baseURL: config.origin,
+    secret: config.secret,
+    database: config.database,
+    trustedOrigins: [config.origin],
+    socialProviders: {
+      google: {
+        clientId: config.googleClientId,
+        clientSecret: config.googleClientSecret,
+        prompt: "select_account",
+        requireEmailVerification: true
+      }
+    },
+    account: {
+      accountLinking: { enabled: false }
+    },
+    user: {
+      validateUserInfo: ({ user }) => {
+        const email = typeof user.email === "string" ? normalizeEmail(user.email) : "";
+        if (!email || email !== ownerEmail) {
+          return {
+            error: "not_allowed",
+            errorDescription: "This Google account is not allowed to sign in."
+          };
+        }
+        if (user.emailVerified !== true) {
+          return {
+            error: "email_not_verified",
+            errorDescription: "This Google account is not allowed to sign in."
+          };
+        }
+        return;
+      }
+    },
+    onAPIError: {
+      errorURL: `${new URL(config.origin).origin}/`
+    }
+  });
+  return {
+    handler: (request) => auth.handler(request),
+    async getSession(request) {
+      const session = await auth.api.getSession({ headers: request.headers });
+      if (!session)
+        return null;
+      return {
+        user: {
+          id: session.user.id,
+          email: session.user.email,
+          name: session.user.name || undefined,
+          emailVerified: session.user.emailVerified
+        }
+      };
+    }
+  };
+}
 
 // src/worker/pg.ts
 function placeholders(sql) {
@@ -1110,11 +1192,32 @@ function neonClient(url) {
     }
   };
 }
+function createAuthPool(connectionString) {
+  const pool = new Pool({
+    connectionString,
+    max: 2,
+    idleTimeoutMillis: 1e4,
+    connectionTimeoutMillis: 1e4,
+    allowExitOnIdle: true
+  });
+  pool.on("error", (error) => {
+    console.error("Postgres pool error", error instanceof Error ? error.message : error);
+  });
+  attachDatabasePool(pool);
+  return pool;
+}
 function envFromValues(values, createClient = neonClient) {
+  const origin = values.APP_ORIGIN?.trim();
+  const ownerEmail = values.OWNER_EMAIL?.trim();
+  const googleClientId = values.GOOGLE_CLIENT_ID?.trim();
+  const googleClientSecret = values.GOOGLE_CLIENT_SECRET?.trim();
+  const secret = values.BETTER_AUTH_SECRET?.trim();
   const env = {
-    FREEBUFF_CLIENT_ID: values.FREEBUFF_CLIENT_ID,
-    FREEBUFF_ISSUER: values.FREEBUFF_ISSUER,
-    APP_ORIGIN: values.APP_ORIGIN,
+    APP_ORIGIN: origin,
+    OWNER_EMAIL: ownerEmail,
+    GOOGLE_CLIENT_ID: googleClientId,
+    GOOGLE_CLIENT_SECRET: googleClientSecret,
+    BETTER_AUTH_SECRET: secret,
     MUX_TOKEN_ID: values.MUX_TOKEN_ID,
     MUX_TOKEN_SECRET: values.MUX_TOKEN_SECRET,
     MUX_WEBHOOK_SECRET: values.MUX_WEBHOOK_SECRET
@@ -1124,13 +1227,28 @@ function envFromValues(values, createClient = neonClient) {
     const client = createClient(databaseUrl);
     env.DB = postgresDatabase(client);
     env.FILES = postgresFiles(client);
+    env.POSTGRES = true;
+    if (origin && ownerEmail && googleClientId && googleClientSecret && secret) {
+      try {
+        env.AUTH = createAuthEngine({
+          origin,
+          ownerEmail,
+          googleClientId,
+          googleClientSecret,
+          secret,
+          database: createAuthPool(databaseUrl)
+        });
+      } catch (error) {
+        console.error("Sign-in setup failed", error instanceof Error ? error.message : error);
+      }
+    }
   }
   return env;
 }
-var cached2;
+var cached;
 function vercelEnv() {
-  cached2 ??= envFromValues(process.env);
-  return cached2;
+  cached ??= envFromValues(process.env);
+  return cached;
 }
 
 // src/worker/vercel-entry.ts

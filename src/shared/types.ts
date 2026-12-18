@@ -1,6 +1,14 @@
+export type SessionUser = {
+  id: string
+  name?: string
+  email?: string
+}
+
+export type SessionMode = 'local' | 'google' | 'setup'
+
 export type Session = {
-  user: { sub: string; name?: string; email?: string } | null
-  mode: 'local' | 'freebuff' | 'setup'
+  user: SessionUser | null
+  mode: SessionMode
   database: boolean
   storage: boolean
   mux: boolean

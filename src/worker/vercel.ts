@@ -1,5 +1,8 @@
+import { attachDatabasePool } from '@vercel/functions'
 import { neon } from '@neondatabase/serverless'
+import { Pool } from 'pg'
 import type { Env } from './auth'
+import { createAuthEngine } from './betterauth'
 import { postgresDatabase, postgresFiles, type SqlClient } from './pg'
 
 export type EnvValues = Record<string, string | undefined>
@@ -14,6 +17,22 @@ function neonClient(url: string): SqlClient {
   }
 }
 
+/** Pool for Better Auth only. App queries stay on the Neon HTTP driver. */
+export function createAuthPool(connectionString: string): Pool {
+  const pool = new Pool({
+    connectionString,
+    max: 2,
+    idleTimeoutMillis: 10_000,
+    connectionTimeoutMillis: 10_000,
+    allowExitOnIdle: true,
+  })
+  pool.on('error', (error) => {
+    console.error('Postgres pool error', error instanceof Error ? error.message : error)
+  })
+  attachDatabasePool(pool)
+  return pool
+}
+
 /**
  * Builds the Vercel environment from plain string values. Postgres (Neon)
  * stores both rows and image files, so DATABASE_URL is the only storage setting.
@@ -22,10 +41,17 @@ export function envFromValues(
   values: EnvValues,
   createClient: SqlClientFactory = neonClient,
 ): Env {
+  const origin = values.APP_ORIGIN?.trim()
+  const ownerEmail = values.OWNER_EMAIL?.trim()
+  const googleClientId = values.GOOGLE_CLIENT_ID?.trim()
+  const googleClientSecret = values.GOOGLE_CLIENT_SECRET?.trim()
+  const secret = values.BETTER_AUTH_SECRET?.trim()
   const env: Env = {
-    FREEBUFF_CLIENT_ID: values.FREEBUFF_CLIENT_ID,
-    FREEBUFF_ISSUER: values.FREEBUFF_ISSUER,
-    APP_ORIGIN: values.APP_ORIGIN,
+    APP_ORIGIN: origin,
+    OWNER_EMAIL: ownerEmail,
+    GOOGLE_CLIENT_ID: googleClientId,
+    GOOGLE_CLIENT_SECRET: googleClientSecret,
+    BETTER_AUTH_SECRET: secret,
     MUX_TOKEN_ID: values.MUX_TOKEN_ID,
     MUX_TOKEN_SECRET: values.MUX_TOKEN_SECRET,
     MUX_WEBHOOK_SECRET: values.MUX_WEBHOOK_SECRET,
@@ -35,6 +61,23 @@ export function envFromValues(
     const client = createClient(databaseUrl)
     env.DB = postgresDatabase(client)
     env.FILES = postgresFiles(client)
+    env.POSTGRES = true
+    if (origin && ownerEmail && googleClientId && googleClientSecret && secret) {
+      try {
+        env.AUTH = createAuthEngine({
+          origin,
+          ownerEmail,
+          googleClientId,
+          googleClientSecret,
+          secret,
+          database: createAuthPool(databaseUrl),
+        })
+      } catch (error) {
+        // A bad sign-in setting fails closed to setup mode instead of failing
+        // every API request before the handler can run.
+        console.error('Sign-in setup failed', error instanceof Error ? error.message : error)
+      }
+    }
   }
   return env
 }

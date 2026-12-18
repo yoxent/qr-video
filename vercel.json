@@ -5,8 +5,7 @@
   "outputDirectory": "dist/client",
   "rewrites": [
     { "source": "/e/(.*)", "destination": "/ar.html" },
-    { "source": "/api/(.*)", "destination": "/api" },
-    { "source": "/auth/freebuff/(.*)", "destination": "/api" }
+    { "source": "/api/(.*)", "destination": "/api" }
   ],
   "headers": [
     {

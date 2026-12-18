@@ -1,5 +1,3 @@
-import { isSameOriginRequest } from '@freebuff/auth'
-import type { FreebuffUser } from '@freebuff/auth'
 import { Hono, type Context, type Handler } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { isCropRect } from '../shared/crop'
@@ -14,7 +12,15 @@ import type {
   ThemeId,
   VideoFit,
 } from '../shared/types'
-import { appOrigin, currentUser, isLocalPreview, publicBaseUrl, type Env } from './auth'
+import {
+  appOrigin,
+  currentUser,
+  isSameOriginRequest,
+  publicBaseUrl,
+  sessionMode,
+  type CurrentUser,
+  type Env,
+} from './auth'
 import {
   EXPERIENCE_COLUMNS,
   ensureSchema,
@@ -39,9 +45,9 @@ import {
 
 type AppContext = {
   Bindings: Env
-  Variables: { user: FreebuffUser; db: Database; files: FileStore }
+  Variables: { user: CurrentUser; db: Database; files: FileStore }
 }
-export type Authenticate = (request: Request, env: Env) => Promise<FreebuffUser | null>
+export type Authenticate = (request: Request, env: Env) => Promise<CurrentUser | null>
 
 // Kept below Vercel's 4.5 MB function request limit after base64 encoding.
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024
@@ -131,14 +137,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
-function sessionMode(request: Request, env: Env): 'local' | 'freebuff' | 'setup' {
-  return isLocalPreview(request, env)
-    ? 'local'
-    : env.FREEBUFF_CLIENT_ID && env.APP_ORIGIN
-      ? 'freebuff'
-      : 'setup'
-}
-
 export function createApp(authenticate: Authenticate = currentUser) {
   const app = new Hono<AppContext>()
 
@@ -147,6 +145,29 @@ export function createApp(authenticate: Authenticate = currentUser) {
   app.use('/api/*', async (c, next) => {
     c.header('Cache-Control', 'private, no-store')
     await next()
+  })
+
+  // Self-hosted Better Auth routes. Mounted after the no-store header middleware
+  // and before the owner middleware so sign-in never requires a session.
+  app.all('/api/auth/*', async (c) => {
+    const auth = c.env.AUTH
+    if (!auth) return c.json({ error: 'Sign-in setup is unavailable.' }, 503)
+    let response: Response
+    try {
+      response = await auth.handler(c.req.raw)
+    } catch (error) {
+      console.error('Auth handler failed', error instanceof Error ? error.message : error)
+      const origin = appOrigin(c.req.raw, c.env) ?? new URL(c.req.url).origin
+      const location = new URL('/', origin)
+      location.searchParams.set('error', 'auth_unavailable')
+      response = new Response(null, {
+        status: 302,
+        headers: { Location: location.toString() },
+      })
+    }
+    const headers = new Headers(response.headers)
+    headers.set('Cache-Control', 'private, no-store')
+    return new Response(response.body, { status: response.status, headers })
   })
 
   app.get('/api/health/readiness', (c) => {
@@ -334,7 +355,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
       .get('db')
       .all<ExperienceRow>(
         `SELECT ${EXPERIENCE_COLUMNS} FROM experiences WHERE owner_sub = ? ORDER BY updated_at DESC, id DESC LIMIT 100`,
-        [c.get('user').sub],
+        [c.get('user').id],
       )
     return c.json({ experiences: rows.map((row) => experienceFor(c, row)) })
   })
@@ -355,14 +376,14 @@ export function createApp(authenticate: Authenticate = currentUser) {
       .get('db')
       .run(
         `INSERT INTO experiences (id, owner_sub, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
-        [id, c.get('user').sub, title, now, now],
+        [id, c.get('user').id, title, now, now],
       )
-    const row = await getExperienceRow(c.get('db'), id, c.get('user').sub)
+    const row = await getExperienceRow(c.get('db'), id, c.get('user').id)
     return c.json({ experience: experienceFor(c, row!) }, 201)
   })
 
   app.get('/api/experiences/:id', async (c) => {
-    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').sub)
+    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
     return row
       ? c.json({ experience: experienceFor(c, row) })
       : c.json({ error: 'Experience not found.' }, 404)
@@ -421,7 +442,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
     }
     if (!sets.length) return c.json({ error: 'Nothing to update.' }, 400)
     sets.push('updated_at = ?')
-    values.push(Date.now(), c.req.param('id'), c.get('user').sub)
+    values.push(Date.now(), c.req.param('id'), c.get('user').id)
     const row = await c
       .get('db')
       .first<ExperienceRow>(
@@ -443,7 +464,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
         503,
       )
     }
-    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').sub)
+    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
     if (!row) return c.json({ error: 'Experience not found.' }, 404)
     const body: unknown = await c.req.json().catch(() => ({}))
     const fileName =
@@ -478,7 +499,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
       c.get('files').delete(sourceKey(row.id)),
       c.get('files').delete(targetKey(row.id)),
     ])
-    const updated = await getExperienceRow(c.get('db'), row.id, c.get('user').sub)
+    const updated = await getExperienceRow(c.get('db'), row.id, c.get('user').id)
     return c.json({
       uploadUrl: upload.url,
       uploadId: upload.id,
@@ -487,7 +508,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
   })
 
   app.post('/api/experiences/:id/demo-video', async (c) => {
-    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').sub)
+    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
     if (!row) return c.json({ error: 'Experience not found.' }, 404)
     const now = Date.now()
     if (row.mux_asset_id) await deleteMuxAsset(c.env, row.mux_asset_id)
@@ -517,12 +538,12 @@ export function createApp(authenticate: Authenticate = currentUser) {
       c.get('files').delete(sourceKey(row.id)),
       c.get('files').delete(targetKey(row.id)),
     ])
-    const updated = await getExperienceRow(c.get('db'), row.id, c.get('user').sub)
+    const updated = await getExperienceRow(c.get('db'), row.id, c.get('user').id)
     return c.json({ experience: experienceFor(c, updated!) })
   })
 
   app.get('/api/experiences/:id/video-status', async (c) => {
-    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').sub)
+    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
     if (!row) return c.json({ error: 'Experience not found.' }, 404)
     const synced =
       row.video_provider === 'mux'
@@ -532,7 +553,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
   })
 
   app.post('/api/experiences/:id/source', async (c) => {
-    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').sub)
+    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
     if (!row) return c.json({ error: 'Experience not found.' }, 404)
     const body: unknown = await c.req.json().catch(() => null)
     if (!isRecord(body)) return c.json({ error: 'Invalid request.' }, 400)
@@ -603,12 +624,12 @@ export function createApp(authenticate: Authenticate = currentUser) {
          WHERE id = ?`,
         [kind, time, now, now, row.id],
       )
-    const updated = await getExperienceRow(c.get('db'), row.id, c.get('user').sub)
+    const updated = await getExperienceRow(c.get('db'), row.id, c.get('user').id)
     return c.json({ experience: experienceFor(c, updated!) })
   })
 
   app.put('/api/experiences/:id/target', async (c) => {
-    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').sub)
+    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
     if (!row) return c.json({ error: 'Experience not found.' }, 404)
     if (!row.source_kind) return c.json({ error: 'Add a photo or frame first.' }, 400)
     const body: unknown = await c.req.json().catch(() => null)
@@ -656,12 +677,12 @@ export function createApp(authenticate: Authenticate = currentUser) {
         now,
         row.id,
       ])
-    const updated = await getExperienceRow(c.get('db'), row.id, c.get('user').sub)
+    const updated = await getExperienceRow(c.get('db'), row.id, c.get('user').id)
     return c.json({ experience: experienceFor(c, updated!) })
   })
 
   app.get('/api/experiences/:id/asset/:kind', async (c) => {
-    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').sub)
+    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
     if (!row) return c.json({ error: 'Experience not found.' }, 404)
     const kind = c.req.param('kind')
     if (kind !== 'source' && kind !== 'target') return c.json({ error: 'Not found.' }, 404)
@@ -676,7 +697,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
   })
 
   app.post('/api/experiences/:id/publish', async (c) => {
-    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').sub)
+    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
     if (!row) return c.json({ error: 'Experience not found.' }, 404)
     const meta = parseTargetMeta(row.target_meta)
     if (row.video_status !== 'ready' || !row.mp4_url) {
@@ -707,12 +728,12 @@ export function createApp(authenticate: Authenticate = currentUser) {
         now,
         row.id,
       ])
-    const updated = await getExperienceRow(c.get('db'), row.id, c.get('user').sub)
+    const updated = await getExperienceRow(c.get('db'), row.id, c.get('user').id)
     return c.json({ experience: experienceFor(c, updated!) })
   })
 
   app.post('/api/experiences/:id/disable', async (c) => {
-    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').sub)
+    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
     if (!row) return c.json({ error: 'Experience not found.' }, 404)
     if (row.status !== 'published') {
       return c.json({ error: 'Only a published experience can be disabled.' }, 400)
@@ -723,12 +744,12 @@ export function createApp(authenticate: Authenticate = currentUser) {
         Date.now(),
         row.id,
       ])
-    const updated = await getExperienceRow(c.get('db'), row.id, c.get('user').sub)
+    const updated = await getExperienceRow(c.get('db'), row.id, c.get('user').id)
     return c.json({ experience: experienceFor(c, updated!) })
   })
 
   app.delete('/api/experiences/:id', async (c) => {
-    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').sub)
+    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
     if (!row) return c.json({ error: 'Experience not found.' }, 404)
     await Promise.all([
       c.get('files').delete(sourceKey(row.id)),
@@ -737,7 +758,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
     if (row.mux_asset_id) await deleteMuxAsset(c.env, row.mux_asset_id)
     await c
       .get('db')
-      .run('DELETE FROM experiences WHERE id = ? AND owner_sub = ?', [row.id, c.get('user').sub])
+      .run('DELETE FROM experiences WHERE id = ? AND owner_sub = ?', [row.id, c.get('user').id])
     return c.json({ ok: true })
   })
 

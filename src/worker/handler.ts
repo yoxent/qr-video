@@ -1,21 +1,19 @@
 import { createApp, type Authenticate } from './app'
-import { getAuth, type Env } from './auth'
+import type { Env } from './auth'
 
 /**
- * Runs the app behind the Freebuff auth wrapper. Shared by the Cloudflare
- * Worker entry and the Vercel function entry.
+ * Runs the app. Shared by the Cloudflare Worker entry and the Vercel function
+ * entry. Better Auth routes serve themselves from `/api/auth/*` and handle
+ * their own errors, so this catch covers only unexpected app failures.
  */
 export function createHandler(authenticate?: Authenticate) {
   const app = createApp(authenticate)
   return async (request: Request, env: Env): Promise<Response> => {
     try {
-      const handle = (req: Request) => Promise.resolve(app.fetch(req, env))
-      const auth = getAuth(env)
-      // SDK auth routes and refreshed cookies run before app routes or static assets.
-      return await (auth ? auth.wrap(handle)(request) : handle(request))
+      return await app.fetch(request, env)
     } catch {
       return Response.json(
-        { error: 'Sign-in setup is unavailable. Please try again later.' },
+        { error: 'The app is unavailable. Please try again later.' },
         {
           status: 503,
           headers: { 'Cache-Control': 'private, no-store' },

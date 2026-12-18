@@ -1,3 +1,4 @@
+import { createAuthClient } from 'better-auth/react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { cropFromView } from '../shared/crop'
@@ -33,6 +34,39 @@ import {
   type PrintOptions,
 } from './print'
 import './style.css'
+
+const authClient = createAuthClient()
+const SIGN_IN_ERROR = 'This Google account is not allowed to sign in.'
+
+function callbackErrorFromUrl(): string {
+  const url = new URL(window.location.href)
+  if (!url.searchParams.has('error')) return ''
+  url.searchParams.delete('error')
+  url.searchParams.delete('error_description')
+  window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
+  return SIGN_IN_ERROR
+}
+
+async function signInWithGoogle(): Promise<void> {
+  try {
+    const { error } = await authClient.signIn.social({
+      provider: 'google',
+      callbackURL: '/',
+      errorCallbackURL: '/',
+    })
+    if (error) window.location.assign('/?error=signin_failed')
+  } catch {
+    window.location.assign('/?error=signin_failed')
+  }
+}
+
+async function signOutOfStudio(): Promise<void> {
+  try {
+    await authClient.signOut()
+  } finally {
+    window.location.reload()
+  }
+}
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init)
@@ -246,8 +280,8 @@ const LANDING_FAQ = [
 ]
 
 function Landing({ session, error }: { session: Session | null; error: string }) {
-  const signInHref = '/auth/freebuff/signin?returnTo=%2F'
-  const canSignIn = session?.mode === 'freebuff'
+  const canSignIn = session?.mode === 'google'
+  const signIn = () => void signInWithGoogle()
   const needsSetup =
     session?.mode === 'setup' || Boolean(session && (!session.database || !session.storage))
   const demoQr = useMemo(
@@ -273,9 +307,9 @@ function Landing({ session, error }: { session: Session | null; error: string })
             Demo
           </a>
           {canSignIn ? (
-            <a className="button" href={signInHref}>
-              Sign in with Freebuff
-            </a>
+            <button className="button" onClick={signIn}>
+              Sign in with Google
+            </button>
           ) : null}
         </div>
       </header>
@@ -297,9 +331,9 @@ function Landing({ session, error }: { session: Session | null; error: string })
             </p>
             <div className="landing-cta-row">
               {canSignIn ? (
-                <a className="button primary large" href={signInHref}>
+                <button className="button primary large" onClick={signIn}>
                   Start creating
-                </a>
+                </button>
               ) : null}
               <a className={`button ${canSignIn ? 'secondary' : 'primary'} large`} href="/e/demo">
                 Open the demo
@@ -307,7 +341,7 @@ function Landing({ session, error }: { session: Session | null; error: string })
             </div>
             {canSignIn ? (
               <p className="landing-note">
-                Sign in with Freebuff to save projects and make your own cards.
+                Sign in with Google to save projects and make your own cards.
               </p>
             ) : needsSetup ? (
               <p className="notice">This app is still being set up. Please try again later.</p>
@@ -444,9 +478,9 @@ function Landing({ session, error }: { session: Session | null; error: string })
               Open demo AR page
             </a>
             {canSignIn ? (
-              <a className="button ghost-light large" href={signInHref}>
+              <button className="button ghost-light large" onClick={signIn}>
                 Sign in to make your own
-              </a>
+              </button>
             ) : null}
           </div>
         </section>
@@ -478,7 +512,7 @@ function Landing({ session, error }: { session: Session | null; error: string })
           <a href="#how-it-works">How it works</a>
           <a href="#features">Features</a>
           <a href="/e/demo">Demo</a>
-          {canSignIn ? <a href={signInHref}>Sign in</a> : null}
+          {canSignIn ? <button className="quiet" onClick={signIn}>Sign in</button> : null}
         </nav>
         <span className="landing-copyright">© 2026 Stillplay</span>
       </footer>
@@ -501,7 +535,7 @@ function App() {
   const [loaded, setLoaded] = useState(false)
   const [experiences, setExperiences] = useState<Experience[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [error, setError] = useState('')
+  const [error, setError] = useState<string>(() => callbackErrorFromUrl())
   const [actionError, setActionError] = useState('')
   const [creating, setCreating] = useState(false)
 
@@ -1174,14 +1208,14 @@ function App() {
           ) : session?.user ? (
             <>
               <span className="account-name">{session.user.name || session.user.email || 'Signed in'}</span>
-              <form method="post" action="/auth/freebuff/signout">
-                <button className="quiet">Sign out</button>
-              </form>
+              <button className="quiet" onClick={() => void signOutOfStudio()}>
+                Sign out
+              </button>
             </>
-          ) : session?.mode === 'freebuff' ? (
-            <a className="button" href="/auth/freebuff/signin?returnTo=%2F">
-              Sign in with Freebuff
-            </a>
+          ) : session?.mode === 'google' ? (
+            <button className="button" onClick={() => void signInWithGoogle()}>
+              Sign in with Google
+            </button>
           ) : null}
         </div>
       </header>
@@ -1211,7 +1245,7 @@ function App() {
         <p className="notice">
           {session.mode === 'setup' || !session.database || !session.storage
             ? 'This app is still being set up. Please try again later.'
-            : 'Sign in with Freebuff to keep your own projects.'}
+            : 'Sign in with Google to keep your own projects.'}
         </p>
       )}
       {error && (
