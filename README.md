@@ -54,10 +54,12 @@ and scanned from there. Paper gives the most reliable tracking.
 - **AR**: the MIT `@8thwall/engine` version `0.1.0`, image tracking only. The
   engine is vendored in `public/xr/` with its `LICENSE` and `README.md`. World
   tracking is disabled. The adapter is in `src/ar/main.ts`.
-- **Video**: Mux direct upload. Mux creates a 1080p source for stills and a 720p
-  MP4 for AR. Frame picking uses Mux thumbnails, or a frame captured in the
-  browser for the sample clip. The 3-minute limit is checked in the browser and
-  again on the server; overlong assets are deleted.
+- **Video**: Mux direct upload. The upload asks for basic quality (no encoding
+  charge) with a 1080p resolution cap and one 720p static MP4 rendition. Mux
+  keeps a 1080p source for stills and frame thumbnails, and a 720p MP4 for AR.
+  Frame picking uses Mux thumbnails, or a frame captured in the browser for the
+  sample clip. The 3-minute limit is checked in the browser and again on the
+  server; overlong assets are deleted.
 - **QR, tracking file, and print files**: QR codes, 3:4 crops, 480 × 640
   grayscale luminance images, and print files are made in the browser with
   `qrcode`, Canvas, and `pdf-lib`. The server assembles the 8th Wall target JSON

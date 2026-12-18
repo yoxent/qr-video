@@ -477,6 +477,21 @@ test('Mux upload, frame picking, MP4 selection and overlong rejection work with 
     if (url === 'https://api.mux.com/video/v1/uploads/upload-long') {
       return json({ id: 'upload-long', asset_id: 'asset-long' })
     }
+    if (url === 'https://api.mux.com/video/v1/uploads/upload-pending') {
+      return json({ id: 'upload-pending', asset_id: 'asset-pending' })
+    }
+    if (url === 'https://api.mux.com/video/v1/assets/asset-pending') {
+      return json({
+        ...asset(8),
+        id: 'asset-pending',
+        static_renditions: {
+          files: [
+            { name: '480p.mp4', status: 'ready' },
+            { name: '720p.mp4', status: 'processing' },
+          ],
+        },
+      })
+    }
     if (url === 'https://api.mux.com/video/v1/assets/asset-long' && method === 'GET') {
       return json(asset(181.2))
     }
@@ -497,6 +512,16 @@ test('Mux upload, frame picking, MP4 selection and overlong rejection work with 
     throw new Error(`Unexpected fetch ${method} ${url}`)
   }) as typeof fetch
 
+  const muxStatus = async (uploadId: string): Promise<Experience> => {
+    const row = await createExperience('alice')
+    await env.DB!.run(
+      "UPDATE experiences SET video_provider = 'mux', video_status = 'uploading', mux_upload_id = ? WHERE id = ?",
+      [uploadId, row.id],
+    )
+    const response = await callIn(muxEnv, `/api/experiences/${row.id}/video-status`, 'alice')
+    return ((await response.json()) as { experience: Experience }).experience
+  }
+
   try {
     const upload = await callIn(muxEnv, `/api/experiences/${id}/video-upload`, 'alice', 'POST', {
       fileName: 'clip.mov',
@@ -510,13 +535,13 @@ test('Mux upload, frame picking, MP4 selection and overlong rejection work with 
     expect(uploadResult.experience.video.status).toBe('uploading')
     const sent = uploadBody as Record<string, any>
     expect(sent.cors_origin).toBe('https://app.example.test')
-    expect(sent.new_asset_settings).toMatchObject({
+    expect(sent.new_asset_settings).toEqual({
       playback_policies: ['public'],
-      video_quality: 'plus',
+      video_quality: 'basic',
       max_resolution_tier: '1080p',
+      static_renditions: [{ resolution: '720p' }],
       passthrough: id,
     })
-    expect(sent.new_asset_settings.static_renditions).toContainEqual({ resolution: '720p' })
 
     const status = await callIn(muxEnv, `/api/experiences/${id}/video-status`, 'alice')
     expect(status.status).toBe(200)
@@ -545,17 +570,17 @@ test('Mux upload, frame picking, MP4 selection and overlong rejection work with 
     const sourceAsset = await callIn(muxEnv, `/api/experiences/${id}/asset/source`, 'alice')
     expect(new Uint8Array(await sourceAsset.arrayBuffer())).toEqual(jpegBytes)
 
-    const long = await createExperience('alice')
-    await env.DB!.run(
-      "UPDATE experiences SET video_provider = 'mux', video_status = 'uploading', mux_upload_id = 'upload-long' WHERE id = ?",
-      [long.id],
-    )
-    const longStatus = await callIn(muxEnv, `/api/experiences/${long.id}/video-status`, 'alice')
-    const rejected = ((await longStatus.json()) as { experience: Experience }).experience
+    const rejected = await muxStatus('upload-long')
     expect(rejected.video.status).toBe('rejected')
     expect(rejected.video.error).toContain('3 minutes')
     expect(rejected.video.mp4Url).toBeNull()
     expect(String(deletedAsset)).toBe('asset-long')
+
+    // Only a ready 720p MP4 is used for AR; another ready MP4 does not count.
+    const pending = await muxStatus('upload-pending')
+    expect(pending.video.status).toBe('processing')
+    expect(pending.video.mp4Url).toBeNull()
+    expect(pending.video.error).toBeNull()
   } finally {
     globalThis.fetch = originalFetch
   }

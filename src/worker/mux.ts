@@ -78,14 +78,9 @@ export async function createMuxUpload(
       timeout: 3600,
       new_asset_settings: {
         playback_policies: ['public'],
-        video_quality: 'plus',
+        video_quality: 'basic',
         max_resolution_tier: '1080p',
-        static_renditions: [
-          { resolution: '720p' },
-          { resolution: '480p' },
-          { resolution: '360p' },
-          { resolution: '270p' },
-        ],
+        static_renditions: [{ resolution: '720p' }],
         passthrough: experienceId,
       },
     }),
@@ -119,9 +114,9 @@ function pickMp4Url(asset: MuxAsset, playbackId: string | null, streamBase: stri
   if (!playbackId) return { url: null, pending: false, skippedAll: false }
   const files = asset.static_renditions?.files ?? []
   if (!files.length) return { url: null, pending: true, skippedAll: false }
-  for (const name of ['720p.mp4', '480p.mp4', '360p.mp4', '270p.mp4']) {
-    const file = files.find((entry) => entry.name === name && entry.status === 'ready')
-    if (file) return { url: `${streamBase}/${playbackId}/${name}`, pending: false, skippedAll: false }
+  const file = files.find((entry) => entry.name === '720p.mp4' && entry.status === 'ready')
+  if (file) {
+    return { url: `${streamBase}/${playbackId}/720p.mp4`, pending: false, skippedAll: false }
   }
   const pending = files.some((entry) =>
     ['preparing', 'created', 'uploading', 'processing'].includes(entry.status || ''),
