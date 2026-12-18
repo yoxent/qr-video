@@ -186,6 +186,304 @@ function captureVideoFrame(video: HTMLVideoElement, time: number): Promise<strin
   })
 }
 
+const LANDING_STEPS = [
+  {
+    title: 'Upload a clip',
+    body: 'Use a video up to 3 minutes, or start with the demo clip. The studio prepares a 1080p source for stills and a 720p file for AR.',
+  },
+  {
+    title: 'Choose the photo',
+    body: 'Upload an image or pick a frame from the video. Crop to a 3:4 window and check that the photo has enough detail to track.',
+  },
+  {
+    title: 'Print and scan',
+    body: 'Download the print files, publish a private link, and scan the QR on the printed card. Point your phone at the photo to play.',
+  },
+]
+
+const LANDING_FEATURES = [
+  {
+    title: 'Plays over the photo',
+    body: 'Point a phone camera at the printed photo. The video sits on the photo window and follows the card.',
+  },
+  {
+    title: 'Print-ready files',
+    body: 'Download 300-DPI PNGs and PDFs with bleed, cut marks, and a flip-alignment test sheet.',
+  },
+  {
+    title: 'QR built in',
+    body: 'The card gets a high error correction QR code. You can also export the QR as SVG or PNG for your own design.',
+  },
+  {
+    title: 'Two layouts',
+    body: 'Put the photo and QR together on one card, or put the QR on the front and the photo on the back.',
+  },
+  {
+    title: 'Trackability check',
+    body: 'The studio checks contrast and edge detail before printing and flags photos that are too flat to track.',
+  },
+  {
+    title: 'No app to install',
+    body: 'Viewers scan the QR and the AR page opens in their phone browser. They do not need an account.',
+  },
+]
+
+const LANDING_FAQ = [
+  {
+    q: 'Do people need an account to view a card?',
+    a: 'No. They scan the QR, tap “Start camera”, and point their phone at the photo. Only the creator signs in to the studio.',
+  },
+  {
+    q: 'What video lengths and formats work?',
+    a: 'Clips up to 3 minutes in common phone formats. Longer videos are rejected before they reach the card.',
+  },
+  {
+    q: 'What card sizes can I print?',
+    a: 'Portrait cards in 4 × 6 in, 5 × 7 in, and A6, with simple paper colours and an optional short caption.',
+  },
+]
+
+function Landing({ session, error }: { session: Session | null; error: string }) {
+  const signInHref = '/auth/freebuff/signin?returnTo=%2F'
+  const canSignIn = session?.mode === 'freebuff'
+  const needsSetup =
+    session?.mode === 'setup' || Boolean(session && (!session.database || !session.storage))
+  const demoQr = useMemo(
+    () => (session ? makeQrMatrix(`${session.publicBaseUrl}/e/demo`) : null),
+    [session?.publicBaseUrl],
+  )
+  const qrTotal = demoQr ? demoQr.size + 8 : 0
+
+  return (
+    <div className="landing">
+      <header className="landing-nav">
+        <a className="wordmark" href="/">
+          Stillplay
+        </a>
+        <nav className="landing-links" aria-label="Page sections">
+          <a href="#how-it-works">How it works</a>
+          <a href="#features">Features</a>
+          <a href="#printing">Printing</a>
+          <a href="#faq">FAQ</a>
+        </nav>
+        <div className="landing-nav-actions">
+          <a className="nav-text-link" href="/e/demo">
+            Demo
+          </a>
+          {canSignIn ? (
+            <a className="button" href={signInHref}>
+              Sign in with Freebuff
+            </a>
+          ) : null}
+        </div>
+      </header>
+
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+
+      <main>
+        <section className="landing-hero">
+          <div className="landing-hero-copy">
+            <span className="eyebrow">Photo cards that play video</span>
+            <h1>Make a printed photo come alive.</h1>
+            <p className="landing-lead">
+              Upload a short clip, pick a still, and print a card. Scan the QR, point your phone at
+              the photo, and the video plays over it.
+            </p>
+            <div className="landing-cta-row">
+              {canSignIn ? (
+                <a className="button primary large" href={signInHref}>
+                  Start creating
+                </a>
+              ) : null}
+              <a className={`button ${canSignIn ? 'secondary' : 'primary'} large`} href="/e/demo">
+                Open the demo
+              </a>
+            </div>
+            {canSignIn ? (
+              <p className="landing-note">
+                Sign in with Freebuff to save projects and make your own cards.
+              </p>
+            ) : needsSetup ? (
+              <p className="notice">This app is still being set up. Please try again later.</p>
+            ) : null}
+            <ul className="landing-points" aria-label="Highlights">
+              <li>4 × 6 in, 5 × 7 in, and A6</li>
+              <li>Print-ready PDFs</li>
+              <li>No app to install</li>
+            </ul>
+          </div>
+
+          <div className="landing-hero-visual" aria-hidden="true">
+            <div className="hero-card">
+              <figure className="hero-photo">
+                <img src="/landing/photo.jpg" alt="" />
+                <span className="hero-play">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+                    <path d="M8 5v14l11-7z" />
+                  </svg>
+                </span>
+              </figure>
+              <div className="hero-strip">
+                {demoQr ? (
+                  <svg
+                    className="hero-qr"
+                    viewBox={`0 0 ${qrTotal} ${qrTotal}`}
+                    shapeRendering="crispEdges"
+                  >
+                    <rect width={qrTotal} height={qrTotal} fill="#ffffff" />
+                    {Array.from({ length: demoQr.size * demoQr.size }, (_, index) =>
+                      demoQr.data[index] === 1 ? (
+                        <rect
+                          key={index}
+                          x={4 + (index % demoQr.size)}
+                          y={4 + Math.floor(index / demoQr.size)}
+                          width="1"
+                          height="1"
+                          fill="#111111"
+                        />
+                      ) : null,
+                    )}
+                  </svg>
+                ) : (
+                  <span className="hero-qr hero-qr-empty" />
+                )}
+                <div className="hero-strip-text">
+                  <strong>Demo card</strong>
+                  <span>Scan · Point at the photo</span>
+                </div>
+              </div>
+            </div>
+            <span className="hero-tag hero-tag-top">Video plays over the photo</span>
+            <span className="hero-tag hero-tag-bottom">Opens in the phone browser</span>
+          </div>
+        </section>
+
+        <section id="how-it-works" className="landing-section">
+          <div className="landing-section-head">
+            <span className="eyebrow">How it works</span>
+            <h2>Three steps from clip to card.</h2>
+            <p>Everything happens in the studio and in your browser. No plug-in or phone app is needed.</p>
+          </div>
+          <ol className="landing-steps">
+            {LANDING_STEPS.map((step, index) => (
+              <li key={step.title} className="landing-step">
+                <span className="landing-index">{String(index + 1).padStart(2, '0')}</span>
+                <h3>{step.title}</h3>
+                <p>{step.body}</p>
+              </li>
+            ))}
+          </ol>
+        </section>
+
+        <section id="features" className="landing-section">
+          <div className="landing-section-head">
+            <span className="eyebrow">Features</span>
+            <h2>Built for the printed card.</h2>
+            <p>
+              From the first upload to the final print, the studio checks the details that make AR
+              work.
+            </p>
+          </div>
+          <div className="landing-features">
+            {LANDING_FEATURES.map((feature, index) => (
+              <article key={feature.title} className="landing-feature">
+                <span className="landing-index">{String(index + 1).padStart(2, '0')}</span>
+                <h3>{feature.title}</h3>
+                <p>{feature.body}</p>
+              </article>
+            ))}
+          </div>
+        </section>
+
+        <section id="printing" className="landing-section">
+          <div className="landing-section-head">
+            <span className="eyebrow">Printing</span>
+            <h2>Print at 100%. Cut on the marks.</h2>
+          </div>
+          <div className="landing-specs">
+            <div className="landing-spec">
+              <strong>4 × 6 in</strong>
+              <span>Standard photo card</span>
+            </div>
+            <div className="landing-spec">
+              <strong>5 × 7 in</strong>
+              <span>Larger portrait card</span>
+            </div>
+            <div className="landing-spec">
+              <strong>A6</strong>
+              <span>105 × 148 mm</span>
+            </div>
+            <div className="landing-spec">
+              <strong>300 DPI</strong>
+              <span>PNG and PDF files</span>
+            </div>
+          </div>
+          <p className="landing-print-note">
+            Each PDF includes bleed, cut marks, and a flip-alignment test sheet for front-and-back
+            cards. Keep the QR at least 25 mm wide on the printed card.
+          </p>
+        </section>
+
+        <section className="landing-banner">
+          <div>
+            <span className="eyebrow">Try it</span>
+            <h2>See a card play on your phone.</h2>
+            <p>
+              Open the demo card PDF on a screen or print it at 100%, then point your phone at the
+              photo.
+            </p>
+          </div>
+          <div className="landing-banner-actions">
+            <a className="button light large" href="/e/demo">
+              Open demo AR page
+            </a>
+            {canSignIn ? (
+              <a className="button ghost-light large" href={signInHref}>
+                Sign in to make your own
+              </a>
+            ) : null}
+          </div>
+        </section>
+
+        <section id="faq" className="landing-section">
+          <div className="landing-section-head">
+            <span className="eyebrow">FAQ</span>
+            <h2>Common questions.</h2>
+          </div>
+          <div className="landing-faq">
+            {LANDING_FAQ.map((item) => (
+              <article key={item.q} className="landing-faq-item">
+                <h3>{item.q}</h3>
+                <p>{item.a}</p>
+              </article>
+            ))}
+          </div>
+        </section>
+      </main>
+
+      <footer className="landing-footer">
+        <div className="landing-footer-brand">
+          <a className="wordmark" href="/">
+            Stillplay
+          </a>
+          <p>Photo cards that play video. Made for print.</p>
+        </div>
+        <nav className="landing-footer-links" aria-label="Footer">
+          <a href="#how-it-works">How it works</a>
+          <a href="#features">Features</a>
+          <a href="/e/demo">Demo</a>
+          {canSignIn ? <a href={signInHref}>Sign in</a> : null}
+        </nav>
+        <span className="landing-copyright">© 2026 Stillplay</span>
+      </footer>
+    </div>
+  )
+}
+
 function StatusBadge({ experience }: { experience: Experience }) {
   const label =
     experience.status === 'published'
@@ -842,6 +1140,19 @@ function App() {
   const frameThumbUrl = experience?.video.playbackId
     ? `${session?.imageBaseUrl || 'https://image.mux.com'}/${experience.video.playbackId}/thumbnail.jpg?time=${framePreviewTime}&width=480&fit_mode=preserve`
     : localFrameUrl
+
+  if (!loaded) {
+    return (
+      <div className="app-loading">
+        <span className="wordmark">Stillplay</span>
+        <p className="muted small">Loading…</p>
+      </div>
+    )
+  }
+
+  if (!session?.user) {
+    return <Landing session={session} error={error} />
+  }
 
   return (
     <main className="studio">
