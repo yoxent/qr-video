@@ -14,7 +14,6 @@ export type Env = {
   FREEBUFF_CLIENT_ID?: string
   FREEBUFF_ISSUER?: string
   APP_ORIGIN?: string
-  PUBLIC_BASE_URL?: string
   MUX_TOKEN_ID?: string
   MUX_TOKEN_SECRET?: string
   MUX_WEBHOOK_SECRET?: string
@@ -76,8 +75,9 @@ export function appOrigin(request: Request, env: Env): string | null {
   )
 }
 
+// Single source for every emitted public URL (QR payloads, share links, and
+// target image paths). On a hosted deploy this is APP_ORIGIN only; a loopback
+// local preview falls back to the request origin.
 export function publicBaseUrl(request: Request, env: Env): string {
-  const configured = env.PUBLIC_BASE_URL?.trim().replace(/\/+$/, '')
-  if (configured) return configured
   return appOrigin(request, env) || new URL(request.url).origin
 }
