@@ -57,8 +57,8 @@ afterAll(() => runtime.dispose())
 // This identity seam exists only in the app factory. The Worker entrypoint
 // never reads these test headers and always calls the real auth SDK.
 const app = createApp(async (request) => {
-  const sub = request.headers.get('test-user')
-  return sub ? { sub } : null
+  const id = request.headers.get('test-user')
+  return id ? { id } : null
 })
 const callIn = (
   targetEnv: Env,
@@ -248,13 +248,17 @@ test('rejects foreign origins, malformed input, invalid fields and oversized bod
   )
   expect(noDb.status).toBe(503)
   expect(await currentUser(new Request('https://app.example.test/'), {} as Env)).toBeNull()
+  // Local preview needs a loopback host and no Postgres database wired.
   expect(
     await currentUser(new Request('http://localhost:5000/'), {
       APP_ORIGIN: 'https://app.example.test',
     } as Env),
+  ).toMatchObject({ id: 'local-preview' })
+  expect(
+    await currentUser(new Request('http://localhost:5000/'), { POSTGRES: true } as Env),
   ).toBeNull()
   expect(await currentUser(new Request('http://localhost:5000/'), {} as Env)).toMatchObject({
-    sub: 'local-preview',
+    id: 'local-preview',
   })
 })
 

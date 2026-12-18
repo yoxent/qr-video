@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { PGlite } from '@electric-sql/pglite'
+import { readFileSync } from 'node:fs'
 import apiFunction from '../src/worker/vercel-entry'
 import type { Experience, PublicExperience, TargetQuality } from '../src/shared/types'
 import type { Env } from '../src/worker/auth'
@@ -34,8 +35,8 @@ afterAll(async () => {
 
 // This seam mirrors the Worker tests; the Vercel entry never reads test headers.
 const handle = createHandler(async (request) => {
-  const sub = request.headers.get('test-user')
-  return sub ? { sub } : null
+  const id = request.headers.get('test-user')
+  return id ? { id } : null
 })
 
 const call = (
@@ -72,7 +73,7 @@ test('Vercel path stores rows and files in Postgres and serves published data', 
   const session = await call('/api/session', 'alice')
   expect(session.status).toBe(200)
   expect(await session.json()).toMatchObject({
-    user: { sub: 'alice' },
+    user: { id: 'alice' },
     database: true,
     storage: true,
   })
@@ -172,7 +173,14 @@ test('Vercel path stores rows and files in Postgres and serves published data', 
 })
 
 test('Vercel function entry answers health and reports setup without configuration', async () => {
-  const keys = ['DATABASE_URL', 'APP_ORIGIN', 'FREEBUFF_CLIENT_ID'] as const
+  const keys = [
+    'DATABASE_URL',
+    'APP_ORIGIN',
+    'OWNER_EMAIL',
+    'GOOGLE_CLIENT_ID',
+    'GOOGLE_CLIENT_SECRET',
+    'BETTER_AUTH_SECRET',
+  ] as const
   const saved = keys.map((key) => process.env[key])
   for (const key of keys) delete process.env[key]
   try {
@@ -208,3 +216,49 @@ test('Vercel function entry answers health and reports setup without configurati
     })
   }
 })
+
+test('Better Auth migration applies cleanly on PGlite without duplicate indexes', async () => {
+  const fresh = new PGlite()
+  await fresh.waitReady
+  try {
+    const sql = readFileSync('migrations/0001_better_auth.sql', 'utf8')
+    await fresh.exec(sql)
+    const tables = await fresh.query<{ table_name: string }>(
+      "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('user', 'session', 'account', 'verification') ORDER BY table_name",
+    )
+    expect(tables.rows.map((row) => row.table_name)).toEqual([
+      'account',
+      'session',
+      'user',
+      'verification',
+    ])
+
+    const indexes = await fresh.query<{ tablename: string; indexname: string; indexdef: string }>(
+      "SELECT tablename, indexname, indexdef FROM pg_indexes WHERE schemaname = 'public' ORDER BY indexname",
+    )
+    const names = indexes.rows.map((row) => row.indexname)
+    expect(new Set(names).size).toBe(names.length)
+    expect(names).toContain('session_userId_idx')
+    expect(names).toContain('account_userId_idx')
+    expect(names).toContain('verification_identifier_idx')
+
+    // The composite account identity index exists exactly once and is unique.
+    const composite = indexes.rows.filter(
+      (row) =>
+        row.tablename === 'account' &&
+        row.indexdef.includes('"providerId"') &&
+        row.indexdef.includes('"accountId"'),
+    )
+    expect(composite).toHaveLength(1)
+    expect(composite[0]!.indexdef).toContain('UNIQUE')
+    expect(composite[0]!.indexname).toBe('account_providerId_accountId_uid')
+
+    // User email has a unique constraint (also an index) for the same-email guard.
+    const emailUnique = indexes.rows.filter(
+      (row) => row.tablename === 'user' && row.indexdef.includes('(email)'),
+    )
+    expect(emailUnique.some((row) => row.indexdef.includes('UNIQUE'))).toBe(true)
+  } finally {
+    await fresh.close()
+  }
+}, 30_000)
