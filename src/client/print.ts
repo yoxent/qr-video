@@ -541,32 +541,36 @@ function drawPdfSide(ctx: PdfContext, side: SideLayout) {
 }
 
 function drawCropMarks(frame: PdfFrame, width: number, height: number) {
-  const x0 = frame.offset
-  const y0 = frame.offset
-  const x1 = frame.offset + width
-  const y1 = frame.offset + height
-  const gap = BLEED + MARK_GAP
+  // Trim edges and mark positions in PDF points from the top-left of the page.
+  const x0 = frame.offset * 72
+  const y0 = frame.offset * 72
+  const x1 = (frame.offset + width) * 72
+  const y1 = (frame.offset + height) * 72
+  const gap = (BLEED + MARK_GAP) * 72
+  const len = MARK_LEN * 72
   const line = (ax: number, ay: number, bx: number, by: number) => {
     frame.page.drawLine({
-      start: { x: pdfX(frame, ax), y: pdfY(frame, ay) },
-      end: { x: pdfX(frame, bx), y: pdfY(frame, by) },
+      start: { x: ax, y: frame.pageH - ay },
+      end: { x: bx, y: frame.pageH - by },
       thickness: 0.5,
       color: rgb(0, 0, 0),
     })
   }
-  for (const [x, dir] of [
-    [x0, -1],
-    [x1, 1],
-  ] as const) {
-    line(x + dir * gap, y0, x + dir * (gap + MARK_LEN), y0)
-    line(x + dir * gap, y1, x + dir * (gap + MARK_LEN), y1)
+  for (const x of [x0, x1]) {
+    for (const [y, dir] of [
+      [y0, -1],
+      [y1, 1],
+    ] as const) {
+      line(x, y + dir * gap, x, y + dir * (gap + len))
+    }
   }
-  for (const [y, dir] of [
-    [y0, -1],
-    [y1, 1],
-  ] as const) {
-    line(x0, y + dir * gap, x0, y + dir * (gap + MARK_LEN))
-    line(x1, y + dir * gap, x1, y + dir * (gap + MARK_LEN))
+  for (const y of [y0, y1]) {
+    for (const [x, dir] of [
+      [x0, -1],
+      [x1, 1],
+    ] as const) {
+      line(x + dir * gap, y, x + dir * (gap + len), y)
+    }
   }
 }
 
