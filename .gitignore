@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.wrangler/
+.vercel/
+.env
+.env.*
+.dev.vars
+!.env.example
+
+# Local source video for scripts/make-demo-assets.mjs (too large for git).
+assets/videos/

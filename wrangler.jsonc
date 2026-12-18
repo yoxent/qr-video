@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "web-app",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-11-11",
+  "assets": {
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "not_found_handling": "single-page-application"
+  },
+  // Local data only during development.
+  "d1_databases": [
+    { "binding": "DB", "database_name": "web-app", "database_id": "00000000-0000-0000-0000-000000000000" }
+  ],
+  "r2_buckets": [
+    { "binding": "FILES", "bucket_name": "web-app-files" }
+  ]
+}

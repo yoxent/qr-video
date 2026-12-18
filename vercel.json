@@ -1,0 +1,20 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "buildCommand": "bun run build",
+  "outputDirectory": "dist/client",
+  "rewrites": [
+    { "source": "/e/(.*)", "destination": "/ar.html" },
+    { "source": "/api/(.*)", "destination": "/api" },
+    { "source": "/auth/freebuff/(.*)", "destination": "/api" }
+  ],
+  "headers": [
+    {
+      "source": "/e/(.*)",
+      "headers": [
+        { "key": "X-Robots-Tag", "value": "noindex, nofollow" },
+        { "key": "Cache-Control", "value": "no-cache" }
+      ]
+    }
+  ]
+}
