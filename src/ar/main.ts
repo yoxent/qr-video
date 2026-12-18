@@ -1,0 +1,610 @@
+import * as THREE from 'three'
+import { getTheme } from '../shared/layout'
+import type { PublicExperience } from '../shared/types'
+import './style.css'
+
+declare global {
+  interface Window {
+    XR8?: any
+    THREE?: typeof THREE
+  }
+}
+
+window.THREE = THREE
+
+const root = document.getElementById('ar-root')!
+root.innerHTML = `
+  <div class="ar-shell" id="ar-shell">
+    <canvas id="ar-canvas" class="ar-canvas" aria-label="Camera view"></canvas>
+
+    <div class="ar-topbar" id="ar-topbar" hidden>
+      <div class="ar-title" id="ar-title"></div>
+      <div class="ar-status" id="ar-status" role="status" aria-live="polite">Starting camera…</div>
+    </div>
+
+    <div class="ar-scan-hint" id="ar-scan-hint" hidden>
+      <div class="ar-scan-frame" aria-hidden="true"></div>
+      <p>Point your camera at the printed photo.</p>
+      <span>Keep the whole photo in view. Avoid glare.</span>
+    </div>
+
+    <div class="ar-controls" id="ar-controls" hidden>
+      <button class="ar-pill" id="ar-sound" type="button" aria-pressed="false">Tap for sound</button>
+      <button class="ar-pill ar-pill-quiet" id="ar-fallback" type="button">Watch video</button>
+    </div>
+
+    <div class="ar-overlay" id="ar-start">
+      <div class="ar-card">
+        <span class="ar-kicker">Stillplay</span>
+        <h1 id="ar-start-title">Loading…</h1>
+        <p id="ar-start-caption"></p>
+        <div class="ar-start-actions">
+          <button class="ar-primary" id="ar-start-button" type="button" disabled>Start camera</button>
+          <button class="ar-secondary" id="ar-watch-button" type="button">Watch video</button>
+        </div>
+        <p class="ar-fine" id="ar-start-note">Allow camera access when your browser asks.</p>
+      </div>
+    </div>
+
+    <div class="ar-overlay ar-overlay-soft" id="ar-lost" hidden>
+      <div class="ar-card ar-card-small">
+        <h2>Point at the photo again</h2>
+        <p>The video will continue when the photo is back in view.</p>
+      </div>
+    </div>
+
+    <div class="ar-overlay ar-overlay-soft" id="ar-play" hidden>
+      <div class="ar-card ar-card-small">
+        <h2>Ready to play</h2>
+        <p>Your browser needs one tap to start the video.</p>
+        <button class="ar-primary" id="ar-play-button" type="button">Play video</button>
+      </div>
+    </div>
+
+    <div class="ar-overlay ar-overlay-soft" id="ar-replay" hidden>
+      <div class="ar-card ar-card-small">
+        <h2>Video finished</h2>
+        <p>Point at the photo and play it again.</p>
+        <button class="ar-primary" id="ar-replay-button" type="button">Replay</button>
+      </div>
+    </div>
+
+    <div class="ar-overlay" id="ar-error" hidden>
+      <div class="ar-card">
+        <span class="ar-kicker">Stillplay</span>
+        <h1 id="ar-error-title">AR could not start</h1>
+        <p id="ar-error-message"></p>
+        <div class="ar-start-actions">
+          <button class="ar-primary" id="ar-error-watch" type="button">Watch video</button>
+          <button class="ar-secondary" id="ar-error-reload" type="button">Try again</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="ar-overlay" id="ar-unavailable" hidden>
+      <div class="ar-card">
+        <span class="ar-kicker">Stillplay</span>
+        <h1>This experience is unavailable.</h1>
+        <p>The link may be disabled, or the card may not be published yet.</p>
+      </div>
+    </div>
+
+    <div class="ar-fallback" id="ar-fallback-view" hidden>
+      <video id="ar-fallback-video" controls playsinline></video>
+      <button class="ar-pill" id="ar-fallback-close" type="button">Close video</button>
+    </div>
+  </div>
+`
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
+const canvas = $<HTMLCanvasElement>('ar-canvas')
+const shell = $<HTMLDivElement>('ar-shell')
+const topbar = $<HTMLDivElement>('ar-topbar')
+const titleEl = $<HTMLDivElement>('ar-title')
+const statusEl = $<HTMLDivElement>('ar-status')
+const scanHint = $<HTMLDivElement>('ar-scan-hint')
+const controls = $<HTMLDivElement>('ar-controls')
+const soundButton = $<HTMLButtonElement>('ar-sound')
+const fallbackButton = $<HTMLButtonElement>('ar-fallback')
+const startOverlay = $<HTMLDivElement>('ar-start')
+const startTitle = $<HTMLHeadingElement>('ar-start-title')
+const startCaption = $<HTMLParagraphElement>('ar-start-caption')
+const startButton = $<HTMLButtonElement>('ar-start-button')
+const watchButton = $<HTMLButtonElement>('ar-watch-button')
+const startNote = $<HTMLParagraphElement>('ar-start-note')
+const lostOverlay = $<HTMLDivElement>('ar-lost')
+const playOverlay = $<HTMLDivElement>('ar-play')
+const playButton = $<HTMLButtonElement>('ar-play-button')
+const replayOverlay = $<HTMLDivElement>('ar-replay')
+const replayButton = $<HTMLButtonElement>('ar-replay-button')
+const errorOverlay = $<HTMLDivElement>('ar-error')
+const errorTitle = $<HTMLHeadingElement>('ar-error-title')
+const errorMessage = $<HTMLParagraphElement>('ar-error-message')
+const errorWatch = $<HTMLButtonElement>('ar-error-watch')
+const errorReload = $<HTMLButtonElement>('ar-error-reload')
+const unavailableOverlay = $<HTMLDivElement>('ar-unavailable')
+const fallbackView = $<HTMLDivElement>('ar-fallback-view')
+const fallbackVideo = $<HTMLVideoElement>('ar-fallback-video')
+const fallbackClose = $<HTMLButtonElement>('ar-fallback-close')
+
+let config: PublicExperience | null = null
+let video: HTMLVideoElement | null = null
+let engineStarted = false
+let targetSeen = false
+let lostTimer: number | null = null
+let anchor: THREE.Group | null = null
+let videoPlane: THREE.Mesh | null = null
+let videoTexture: THREE.VideoTexture | null = null
+let engineErrorShown = false
+
+function setStatus(text: string) {
+  statusEl.textContent = text
+}
+
+function show(el: HTMLElement, visible: boolean) {
+  el.hidden = !visible
+}
+
+function showUnavailable() {
+  show(startOverlay, false)
+  show(unavailableOverlay, true)
+}
+
+function showError(title: string, message: string) {
+  if (engineErrorShown) return
+  engineErrorShown = true
+  errorTitle.textContent = title
+  errorMessage.textContent = message
+  show(errorOverlay, true)
+  show(lostOverlay, false)
+  show(playOverlay, false)
+  show(replayOverlay, false)
+  show(scanHint, false)
+  if (video) video.pause()
+}
+
+function openFallback() {
+  if (!config) return
+  if (video) video.pause()
+  try {
+    window.XR8?.stop?.()
+  } catch {
+    // The normal video still works if the AR engine cannot stop cleanly.
+  }
+  fallbackVideo.src = config.mp4Url
+  fallbackVideo.muted = false
+  show(fallbackView, true)
+  show(startOverlay, false)
+  show(errorOverlay, false)
+  void fallbackVideo.play().catch(() => undefined)
+}
+
+function closeFallback() {
+  fallbackVideo.pause()
+  fallbackVideo.removeAttribute('src')
+  fallbackVideo.load()
+  window.location.reload()
+}
+
+function waitForXR8(timeoutMs = 15000): Promise<any> {
+  if (window.XR8) return Promise.resolve(window.XR8)
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      window.removeEventListener('xrloaded', onLoaded)
+      reject(new Error('The AR engine did not load.'))
+    }, timeoutMs)
+    const onLoaded = () => {
+      window.clearTimeout(timer)
+      if (window.XR8) resolve(window.XR8)
+      else reject(new Error('The AR engine did not load.'))
+    }
+    window.addEventListener('xrloaded', onLoaded, { once: true })
+  })
+}
+
+function syncCanvasSize() {
+  const width = window.innerWidth
+  const height = window.innerHeight
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width
+    canvas.height = height
+  }
+}
+
+const fullWindowCanvasModule = {
+  name: 'stillplay-full-window-canvas',
+  onAttach: () => {
+    syncCanvasSize()
+    window.addEventListener('resize', syncCanvasSize)
+    window.visualViewport?.addEventListener('resize', syncCanvasSize)
+  },
+  onDeviceOrientationChange: () => {
+    window.requestAnimationFrame(syncCanvasSize)
+  },
+  onDetach: () => {
+    window.removeEventListener('resize', syncCanvasSize)
+    window.visualViewport?.removeEventListener('resize', syncCanvasSize)
+  },
+}
+
+function updateSoundLabel() {
+  if (!video) return
+  soundButton.textContent = video.muted ? 'Tap for sound' : 'Sound on'
+  soundButton.setAttribute('aria-pressed', String(!video.muted))
+}
+
+function hidePlayOverlays() {
+  show(playOverlay, false)
+  show(replayOverlay, false)
+}
+
+function attemptPlay() {
+  if (!video || !targetSeen) return
+  if (video.ended) {
+    show(replayOverlay, true)
+    return
+  }
+  const result = video.play()
+  if (result && typeof result.catch === 'function') {
+    result.catch(() => {
+      if (targetSeen && !video?.ended) show(playOverlay, true)
+    })
+  }
+}
+
+function markSeen() {
+  targetSeen = true
+  if (lostTimer !== null) {
+    window.clearTimeout(lostTimer)
+    lostTimer = null
+  }
+  show(lostOverlay, false)
+  show(scanHint, false)
+  if (!video) return
+  if (video.ended) {
+    show(replayOverlay, true)
+    setStatus('Video finished')
+    return
+  }
+  if (video.paused) attemptPlay()
+}
+
+function markLost() {
+  targetSeen = false
+  if (anchor) anchor.visible = false
+  if (lostTimer !== null) window.clearTimeout(lostTimer)
+  lostTimer = window.setTimeout(() => {
+    lostTimer = null
+    if (targetSeen || !video) return
+    if (!video.ended) {
+      video.pause()
+      show(lostOverlay, true)
+      setStatus('Paused · point at the photo again')
+    }
+  }, 550)
+}
+
+function updateTarget(detail: any) {
+  if (!anchor || !detail) return
+  anchor.position.set(detail.position.x, detail.position.y, detail.position.z)
+  anchor.quaternion.set(
+    detail.rotation.x,
+    detail.rotation.y,
+    detail.rotation.z,
+    detail.rotation.w,
+  )
+  anchor.scale.setScalar(detail.scale || 1)
+  anchor.visible = true
+  markSeen()
+}
+
+function buildSceneModule(XR8: any) {
+  return {
+    name: 'stillplay-scene',
+    onStart: () => {
+      if (!config || !video) return
+      const { scene } = XR8.Threejs.xrScene()
+      anchor = new THREE.Group()
+      anchor.visible = false
+      scene.add(anchor)
+
+      const targetAspect = 0.75
+      const vw = video.videoWidth || config.videoWidth || 720
+      const vh = video.videoHeight || config.videoHeight || 960
+      const videoAspect = vw / vh
+
+      if (config.fitMode === 'fit') {
+        const backing = new THREE.Mesh(
+          new THREE.PlaneGeometry(targetAspect, 1),
+          new THREE.MeshBasicMaterial({ color: 0x000000 }),
+        )
+        backing.position.z = -0.002
+        anchor.add(backing)
+      }
+
+      videoTexture = new THREE.VideoTexture(video)
+      videoTexture.colorSpace = THREE.SRGBColorSpace
+      videoTexture.minFilter = THREE.LinearFilter
+      videoTexture.magFilter = THREE.LinearFilter
+      videoTexture.generateMipmaps = false
+      videoTexture.wrapS = THREE.ClampToEdgeWrapping
+      videoTexture.wrapT = THREE.ClampToEdgeWrapping
+
+      let planeW = targetAspect
+      let planeH = 1
+      if (config.fitMode === 'fill') {
+        if (videoAspect > targetAspect) {
+          const repeatX = targetAspect / videoAspect
+          videoTexture.repeat.set(repeatX, 1)
+          videoTexture.offset.set((1 - repeatX) / 2, 0)
+        } else if (videoAspect < targetAspect) {
+          const repeatY = videoAspect / targetAspect
+          videoTexture.repeat.set(1, repeatY)
+          videoTexture.offset.set(0, (1 - repeatY) / 2)
+        }
+      } else if (videoAspect > targetAspect) {
+        planeW = targetAspect
+        planeH = targetAspect / videoAspect
+      } else {
+        planeH = 1
+        planeW = videoAspect
+      }
+
+      videoPlane = new THREE.Mesh(
+        new THREE.PlaneGeometry(planeW, planeH),
+        new THREE.MeshBasicMaterial({ map: videoTexture, toneMapped: false }),
+      )
+      videoPlane.position.z = 0.001
+      anchor.add(videoPlane)
+    },
+    onCameraStatusChange: ({ status, reason }: { status: string; reason?: string }) => {
+      if (status === 'requesting') {
+        setStatus('Allow camera access')
+      } else if (status === 'hasVideo') {
+        setStatus('Point at the photo')
+        show(scanHint, true)
+      } else if (status === 'failed') {
+        const message =
+          reason === 'DENY_CAMERA'
+            ? 'Camera access was denied. Allow camera access in your browser settings, or watch the video.'
+            : reason === 'NO_CAMERA'
+              ? 'No usable camera was found. You can watch the video instead.'
+              : 'The camera could not start. Check camera permissions, or watch the video.'
+        showError('Camera could not start', message)
+      }
+    },
+    onException: (error: unknown) => {
+      console.error('[Stillplay AR]', error)
+      showError(
+        'AR could not start',
+        'This browser could not run the AR view. Open the link in Safari or Chrome, or watch the video.',
+      )
+    },
+    listeners: [
+      {
+        event: 'reality.imagescanning',
+        process: () => {
+          if (!targetSeen) setStatus('Point at the photo')
+        },
+      },
+      {
+        event: 'reality.imagefound',
+        process: ({ detail }: { detail: any }) => updateTarget(detail),
+      },
+      {
+        event: 'reality.imageupdated',
+        process: ({ detail }: { detail: any }) => updateTarget(detail),
+      },
+      {
+        event: 'reality.imagelost',
+        process: () => markLost(),
+      },
+    ],
+  }
+}
+
+async function startAR() {
+  if (engineStarted || !config || !video) return
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+    showError(
+      'Camera is not available',
+      'Open this link over HTTPS in Safari or Chrome to use the camera. You can watch the video instead.',
+    )
+    return
+  }
+  const testCanvas = document.createElement('canvas')
+  if (!testCanvas.getContext('webgl') && !testCanvas.getContext('webgl2')) {
+    showError(
+      'AR is not supported here',
+      'This browser does not support WebGL. Open the link in Safari or Chrome, or watch the video.',
+    )
+    return
+  }
+
+  engineStarted = true
+  startButton.disabled = true
+  startNote.textContent = 'Starting the camera…'
+  try {
+    const XR8 = await waitForXR8()
+    syncCanvasSize()
+    show(startOverlay, false)
+    show(topbar, true)
+    show(controls, true)
+    show(scanHint, true)
+    setStatus('Allow camera access')
+
+    XR8.XrController.configure({
+      disableWorldTracking: true,
+      imageTargetData: [config.target],
+    })
+    XR8.addCameraPipelineModules([
+      fullWindowCanvasModule,
+      XR8.GlTextureRenderer.pipelineModule(),
+      XR8.Threejs.pipelineModule(),
+      XR8.XrController.pipelineModule(),
+      buildSceneModule(XR8),
+    ])
+    await Promise.resolve(
+      XR8.run({
+        canvas,
+        allowedDevices: XR8.XrConfig.device().ANY,
+      }),
+    )
+  } catch (error) {
+    console.error('[Stillplay AR]', error)
+    engineStarted = false
+    startButton.disabled = false
+    startNote.textContent = 'AR could not start. You can still watch the video.'
+    showError(
+      'AR could not start',
+      'The AR view could not start on this device. Open the link in Safari or Chrome, or watch the video.',
+    )
+  }
+}
+
+function wireVideo() {
+  if (!video) return
+  video.addEventListener('playing', () => {
+    hidePlayOverlays()
+    show(lostOverlay, false)
+    setStatus('Playing')
+  })
+  video.addEventListener('waiting', () => {
+    if (targetSeen) setStatus('Buffering video…')
+  })
+  video.addEventListener('pause', () => {
+    if (!video || video.ended) return
+    if (targetSeen) setStatus('Paused')
+  })
+  video.addEventListener('ended', () => {
+    show(replayOverlay, true)
+    show(playOverlay, false)
+    setStatus('Video finished')
+  })
+  video.addEventListener('error', () => {
+    showError(
+      'Video could not load',
+      'The video file did not load. Check your connection and try again.',
+    )
+  })
+}
+
+async function loadVideo(url: string): Promise<HTMLVideoElement> {
+  const el = document.createElement('video')
+  el.className = 'ar-video-source'
+  el.crossOrigin = 'anonymous'
+  el.playsInline = true
+  el.muted = true
+  el.preload = 'auto'
+  el.setAttribute('playsinline', '')
+  el.setAttribute('webkit-playsinline', '')
+  el.src = url
+  document.body.appendChild(el)
+  await new Promise<void>((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error('Video timed out.')), 20000)
+    const done = () => {
+      window.clearTimeout(timer)
+      resolve()
+    }
+    const fail = () => {
+      window.clearTimeout(timer)
+      reject(new Error('Video could not load.'))
+    }
+    if (el.readyState >= 1) return done()
+    el.addEventListener('loadedmetadata', done, { once: true })
+    el.addEventListener('error', fail, { once: true })
+  })
+  el.load()
+  return el
+}
+
+async function boot() {
+  const match = window.location.pathname.match(/^\/e\/([^/]+)\/?$/)
+  let slug = ''
+  try {
+    slug = match ? decodeURIComponent(match[1]!) : ''
+  } catch {
+    slug = ''
+  }
+  if (!slug) {
+    showUnavailable()
+    return
+  }
+  try {
+    const response = await fetch(`/api/public/experiences/${encodeURIComponent(slug)}`, {
+      headers: { Accept: 'application/json' },
+    })
+    if (!response.ok) {
+      showUnavailable()
+      return
+    }
+    const body = (await response.json()) as { experience?: PublicExperience }
+    if (!body.experience) {
+      showUnavailable()
+      return
+    }
+    config = body.experience
+  } catch {
+    showUnavailable()
+    return
+  }
+
+  document.title = `${config.title} · Stillplay`
+  const theme = getTheme(config.theme)
+  shell.style.setProperty('--ar-paper', theme.paper)
+  shell.style.setProperty('--ar-ink', theme.ink)
+  startTitle.textContent = config.title
+  startCaption.textContent = config.caption || 'Point your camera at the printed photo.'
+  titleEl.textContent = config.title
+
+  try {
+    video = await loadVideo(config.mp4Url)
+    wireVideo()
+    startButton.disabled = false
+    startNote.textContent = 'Allow camera access when your browser asks.'
+  } catch {
+    startButton.disabled = true
+    startNote.textContent = 'The video could not load. Check your connection and reload.'
+    showError(
+      'Video could not load',
+      'The video file did not load. Check your connection and try again.',
+    )
+  }
+}
+
+startButton.addEventListener('click', () => void startAR())
+watchButton.addEventListener('click', openFallback)
+fallbackButton.addEventListener('click', openFallback)
+errorWatch.addEventListener('click', openFallback)
+errorReload.addEventListener('click', () => window.location.reload())
+fallbackClose.addEventListener('click', closeFallback)
+playButton.addEventListener('click', () => {
+  show(playOverlay, false)
+  attemptPlay()
+})
+replayButton.addEventListener('click', () => {
+  if (!video) return
+  video.currentTime = 0
+  show(replayOverlay, false)
+  if (targetSeen) attemptPlay()
+  else {
+    show(lostOverlay, true)
+    setStatus('Point at the photo to play again')
+  }
+})
+soundButton.addEventListener('click', () => {
+  if (!video) return
+  video.muted = !video.muted
+  updateSoundLabel()
+  if (!video.muted && targetSeen && video.paused && !video.ended) attemptPlay()
+})
+
+window.addEventListener('pagehide', () => {
+  try {
+    window.XR8?.stop?.()
+  } catch {
+    // Ignore cleanup errors.
+  }
+})
+
+void boot()
