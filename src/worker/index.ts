@@ -8,10 +8,6 @@ type WorkerEnv = {
   DB?: D1Database
   FILES?: R2Bucket
   APP_ORIGIN?: string
-  OWNER_EMAIL?: string
-  GOOGLE_CLIENT_ID?: string
-  GOOGLE_CLIENT_SECRET?: string
-  BETTER_AUTH_SECRET?: string
   MUX_TOKEN_ID?: string
   MUX_TOKEN_SECRET?: string
   MUX_WEBHOOK_SECRET?: string
@@ -43,10 +39,6 @@ function toEnv(raw: WorkerEnv): Env {
     DB,
     FILES,
     APP_ORIGIN: raw.APP_ORIGIN,
-    OWNER_EMAIL: raw.OWNER_EMAIL,
-    GOOGLE_CLIENT_ID: raw.GOOGLE_CLIENT_ID,
-    GOOGLE_CLIENT_SECRET: raw.GOOGLE_CLIENT_SECRET,
-    BETTER_AUTH_SECRET: raw.BETTER_AUTH_SECRET,
     MUX_TOKEN_ID: raw.MUX_TOKEN_ID,
     MUX_TOKEN_SECRET: raw.MUX_TOKEN_SECRET,
     MUX_WEBHOOK_SECRET: raw.MUX_WEBHOOK_SECRET,

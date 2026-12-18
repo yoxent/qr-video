@@ -140,9 +140,9 @@ copy of the names is in `.env.example`.
    creates the Better Auth user row and its id.
 7. Move the existing project rows from the old sign-in id to the new user id
    (see below). Then check that the studio lists the projects and that the
-   session shows the database and storage as ready. Keep `FREEBUFF_CLIENT_ID`
-   until this check passes; the new code ignores it. Remove it after the cutover
-   is verified. Make the final QR codes only after the final domain is set in
+   session shows the database and storage as ready. The new code ignores
+   `FREEBUFF_CLIENT_ID`; remove it from Vercel if an old deployment still sets
+   it. Make the final QR codes only after the final domain is set in
    `APP_ORIGIN`.
 
 Without `DATABASE_URL`, the studio reports that setup is incomplete. Without Mux
@@ -176,8 +176,10 @@ assets are keyed by experience id, and slugs do not change. Published cards stay
 live through the migration and the move. Only the studio project list is empty
 between the first Google sign-in and the move.
 
-**Rollback:** restore the previous deployment (Freebuff sign-in) and move the
-rows back with the direct connection:
+**Rollback:** restore the previous deployment (Freebuff sign-in), and restore
+its `FREEBUFF_CLIENT_ID` (and `FREEBUFF_ISSUER`, if it was used) in Vercel.
+The new deployment ignores both variables. Then move the rows back with the
+direct connection:
 
 ```sql
 UPDATE experiences SET owner_sub = '<old-freebuff-sub>'
@@ -185,8 +187,7 @@ WHERE owner_sub = '<new-better-auth-user-id>';
 ```
 
 This moves every row back, including rows created during the new window. Leave
-`slug`, `files`, and Mux assets unchanged. Keep the old `FREEBUFF_CLIENT_ID`
-until rollback is no longer needed.
+`slug`, `files`, and Mux assets unchanged.
 
 **Changing `OWNER_EMAIL`:** the allowlist is checked on every sign-in and on
 every request (`/api/session` and every owner route), without case.

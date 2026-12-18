@@ -43,6 +43,16 @@ export type Env = {
 
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]'])
 
+export function normalizeOrigin(value: string | undefined): string | undefined {
+  const trimmed = value?.trim()
+  if (!trimmed) return undefined
+  try {
+    return new URL(trimmed).origin
+  } catch {
+    return trimmed
+  }
+}
+
 export function normalizeEmail(value: string): string {
   return value.trim().toLowerCase()
 }
@@ -99,14 +109,14 @@ export async function currentUser(
 
 export function appOrigin(request: Request, env: Env): string | null {
   return (
-    env.APP_ORIGIN ||
+    normalizeOrigin(env.APP_ORIGIN) ||
     (isLocalPreview(request, env) ? new URL(request.url).origin : null)
   )
 }
 
 // Single source for every emitted public URL (QR payloads, share links, and
-// target image paths). On a hosted deploy this is APP_ORIGIN only; a loopback
-// local preview falls back to the request origin.
+// target image paths). Uses APP_ORIGIN when set, and the request origin only
+// for a loopback local preview or a setup-only deploy.
 export function publicBaseUrl(request: Request, env: Env): string {
   return appOrigin(request, env) || new URL(request.url).origin
 }

@@ -73,6 +73,16 @@ var DEMO_EXPERIENCE = {
 
 // src/worker/auth.ts
 var LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+function normalizeOrigin(value) {
+  const trimmed = value?.trim();
+  if (!trimmed)
+    return;
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return trimmed;
+  }
+}
 function normalizeEmail(value) {
   return value.trim().toLowerCase();
 }
@@ -109,7 +119,7 @@ async function currentUser(request, env) {
   return null;
 }
 function appOrigin(request, env) {
-  return env.APP_ORIGIN || (isLocalPreview(request, env) ? new URL(request.url).origin : null);
+  return normalizeOrigin(env.APP_ORIGIN) || (isLocalPreview(request, env) ? new URL(request.url).origin : null);
 }
 function publicBaseUrl(request, env) {
   return appOrigin(request, env) || new URL(request.url).origin;
@@ -1207,7 +1217,7 @@ function createAuthPool(connectionString) {
   return pool;
 }
 function envFromValues(values, createClient = neonClient) {
-  const origin = values.APP_ORIGIN?.trim();
+  const origin = normalizeOrigin(values.APP_ORIGIN);
   const ownerEmail = values.OWNER_EMAIL?.trim();
   const googleClientId = values.GOOGLE_CLIENT_ID?.trim();
   const googleClientSecret = values.GOOGLE_CLIENT_SECRET?.trim();

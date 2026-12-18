@@ -1,7 +1,7 @@
 import { attachDatabasePool } from '@vercel/functions'
 import { neon } from '@neondatabase/serverless'
 import { Pool } from 'pg'
-import type { Env } from './auth'
+import { normalizeOrigin, type Env } from './auth'
 import { createAuthEngine } from './betterauth'
 import { postgresDatabase, postgresFiles, type SqlClient } from './pg'
 
@@ -41,7 +41,7 @@ export function envFromValues(
   values: EnvValues,
   createClient: SqlClientFactory = neonClient,
 ): Env {
-  const origin = values.APP_ORIGIN?.trim()
+  const origin = normalizeOrigin(values.APP_ORIGIN)
   const ownerEmail = values.OWNER_EMAIL?.trim()
   const googleClientId = values.GOOGLE_CLIENT_ID?.trim()
   const googleClientSecret = values.GOOGLE_CLIENT_SECRET?.trim()

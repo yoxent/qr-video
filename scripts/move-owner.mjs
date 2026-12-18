@@ -76,9 +76,9 @@ export async function moveOwnerRows({ query, ownerEmail, oldOwnerSub, expectedOl
       'UPDATE experiences SET owner_sub = $1 WHERE owner_sub = $2 RETURNING id',
       [newOwnerId, oldSub],
     )
-    if (movedRows.length !== oldRows.length) {
+    if (movedRows.length !== expectedOldRows) {
       throw new Error(
-        `Moved ${movedRows.length} row(s) but ${oldRows.length} old row(s) were found. Rolling back.`,
+        `Moved ${movedRows.length} row(s) but expected ${expectedOldRows}. Rolling back.`,
       )
     }
     await query('COMMIT')

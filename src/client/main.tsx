@@ -37,14 +37,20 @@ import './style.css'
 
 const authClient = createAuthClient()
 const SIGN_IN_ERROR = 'This Google account is not allowed to sign in.'
+const SIGN_IN_RETRY = 'Sign-in failed. Please try again.'
 
 function callbackErrorFromUrl(): string {
   const url = new URL(window.location.href)
-  if (!url.searchParams.has('error')) return ''
+  const code = url.searchParams.get('error')
+  if (!code) return ''
   url.searchParams.delete('error')
   url.searchParams.delete('error_description')
   window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
-  return SIGN_IN_ERROR
+  if (code === 'access_denied') return 'Google sign-in was cancelled.'
+  if (code === 'not_allowed' || code === 'email_not_verified' || code === 'account_not_linked') {
+    return SIGN_IN_ERROR
+  }
+  return SIGN_IN_RETRY
 }
 
 async function signInWithGoogle(): Promise<void> {
