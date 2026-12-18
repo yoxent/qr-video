@@ -155,17 +155,16 @@ execFileSync('ffmpeg', [
   '-q:v', '2', 'public/demo/target-luminance.jpg',
 ], { stdio: 'inherit' })
 
-const sampleVideo = 'assets/videos/ThisIsBlast.mp4'
+const sampleVideo = 'assets/videos/footsteps-sfx.mp4'
 if (!existsSync(sampleVideo)) {
   console.error(`Missing ${sampleVideo}. Add the sample video and run again.`)
   process.exit(1)
 }
-// The source is 10:27, over the 3-minute limit. Use the first 3 minutes.
+// A short demo clip keeps AR tests fast. The 3-minute upload limit is unchanged.
 execFileSync('ffmpeg', [
   '-y',
-  '-ss', '0', '-t', '179.5',
   '-i', sampleVideo,
-  '-vf', 'scale=720:1280:flags=lanczos,fps=30',
+  '-vf', 'scale=1280:720:flags=lanczos,fps=30',
   '-c:v', 'libx264', '-preset', 'medium', '-crf', '26', '-pix_fmt', 'yuv420p',
   '-c:a', 'aac', '-b:a', '96k',
   '-movflags', '+faststart',

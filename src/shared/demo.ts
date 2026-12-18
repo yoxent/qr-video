@@ -4,10 +4,10 @@ export const DEMO_SLUG = 'demo'
 
 export const DEMO_VIDEO = {
   mp4Url: '/demo/demo.mp4',
-  duration: 179.5,
-  width: 720,
-  height: 1280,
-  fileName: 'ThisIsBlast.mp4',
+  duration: 21.2,
+  width: 1280,
+  height: 720,
+  fileName: 'footsteps-sfx.mp4',
 } as const
 
 export const DEMO_TARGET: ImageTargetData = {
