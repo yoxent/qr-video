@@ -18,9 +18,11 @@ and scanned from there. Paper gives the most reliable tracking.
   camera starts on a tap, video pauses when the card is lost and resumes when it
   is found, replay at the end, muted start with a **Tap for sound** button, and a
   **Watch video** fallback.
-- **Demo** at `/e/demo`: a built-in sample clip (the first 3 minutes of
-  `assets/videos/ThisIsBlast.mp4`, transcoded to 720p) and sample target for
-  testing the AR view and card alignment without Mux keys.
+- **Demo** at `/e/demo`: a built-in short sample clip
+  (`assets/videos/footsteps-sfx.mp4`, 21 seconds, transcoded to 1280 × 720) and
+  sample target for testing the AR view and card alignment without Mux keys.
+  The 3-minute video limit is unchanged; the demo clip is short only so tests
+  are faster.
 
 ### Layouts and downloads
 
@@ -73,12 +75,11 @@ bun run typecheck
 bun run build
 ```
 
-Open the URL printed by Vite. For now the app runs locally only, with no
-hosted deployment. Local dev uses the Cloudflare Vite plugin with local D1 and
-R2, so no database setup is needed. On a loopback origin with no
+Open the URL printed by Vite. Local dev uses the Cloudflare Vite plugin with
+local D1 and R2, so no database setup is needed. On a loopback origin with no
 auth configuration, the app uses one clearly labelled local preview identity.
 This fallback never applies on a hosted origin or with incomplete sign-in
-configuration.
+configuration. The hosted app runs on Vercel with Neon; see Deploy on Vercel.
 
 ### Environment variables for Vercel
 
@@ -88,19 +89,21 @@ copy of the names is in `.env.example`.
 | Variable | Needed for | Notes |
 | --- | --- | --- |
 | `DATABASE_URL` | Studio and public pages | Postgres connection string (for example from Vercel Marketplace → Neon). The `experiences` and `files` tables are created automatically. |
-| `APP_ORIGIN` | Sign-in and QR links | The site's final origin, for example `https://stillplay.example`. Never a preview URL for final cards. |
+| `APP_ORIGIN` | Sign-in, QR links, and tracking files | The single source for every public URL the app emits, for example `https://stillplay.example`. Never a preview URL for final cards. |
 | `FREEBUFF_CLIENT_ID` | Studio sign-in | Public client ID registered for `<APP_ORIGIN>/auth/freebuff/callback`. |
 | `FREEBUFF_ISSUER` | Only for a non-production Freebuff | Leave unset for normal use. |
 | `MUX_TOKEN_ID`, `MUX_TOKEN_SECRET` | Real video upload | Without them the studio still works with **Use demo clip**. |
 | `MUX_WEBHOOK_SECRET` | Mux webhook | Set the Mux webhook URL to `https://<your-domain>/api/webhooks/mux`. |
-| `PUBLIC_BASE_URL` | Optional | Overrides the base for QR links and target image URLs. Use the final production URL. |
 
 ### Deploy on Vercel
 
 1. Push the project to a Git provider and import it at Vercel, or link it with
    the Vercel CLI. Keep the Vite preset. `vercel.json` already sets the build
    command (`bun run build`) and output folder (`dist/client`). Vercel installs
-   with `bun install` because `bun.lock` is present.
+   with `bun install` because `bun.lock` is present. `api/index.js` is a
+   generated bundle of `src/worker/vercel-entry.ts`; run `bun run build:api`
+   after worker changes and commit the result. Vercel detects functions in
+   `api/` before the build runs, so the bundle must be in the repository.
 2. Add a Postgres database (Neon, from the Vercel Marketplace) to the project
    and make sure `DATABASE_URL` is set for Production (and Preview if wanted).
 3. Set `APP_ORIGIN` to the final origin. Register the sign-in callback for that
@@ -133,7 +136,9 @@ files go straight from the browser to Mux and do not pass through the function.
 
 ## Project map
 
-- `api/index.ts` — Vercel function entry (`/api/*` and `/auth/freebuff/*`).
+- `api/index.js` — generated Vercel function bundle (`/api/*` and
+  `/auth/freebuff/*`), built from `src/worker/vercel-entry.ts`.
+- `src/worker/vercel-entry.ts` — Vercel function source.
 - `vercel.json` — Vercel build settings, rewrites, and AR page headers.
 - `src/client/main.tsx` — studio UI and project flow.
 - `src/client/print.ts` — Canvas card rendering, QR exports, PDFs, test sheet.
