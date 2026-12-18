@@ -68,13 +68,13 @@ function formatDate(timestamp: number): string {
   return new Date(timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
 }
 
-function probeVideoDuration(file: File): Promise<number> {
+function probeVideo(file: File): Promise<{ duration: number; width: number; height: number }> {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file)
     const video = document.createElement('video')
     const timer = window.setTimeout(() => {
       cleanup()
-      reject(new Error('Could not read the video length.'))
+      reject(new Error('Could not read the video file.'))
     }, 12000)
     const cleanup = () => {
       window.clearTimeout(timer)
@@ -85,12 +85,14 @@ function probeVideoDuration(file: File): Promise<number> {
     video.preload = 'metadata'
     video.onloadedmetadata = () => {
       const duration = video.duration
+      const width = video.videoWidth
+      const height = video.videoHeight
       cleanup()
-      resolve(duration)
+      resolve({ duration, width, height })
     }
     video.onerror = () => {
       cleanup()
-      reject(new Error('Could not read the video.'))
+      reject(new Error('Could not read the video file.'))
     }
     video.src = url
   })
@@ -189,7 +191,7 @@ function captureVideoFrame(video: HTMLVideoElement, time: number): Promise<strin
 const LANDING_STEPS = [
   {
     title: 'Upload a clip',
-    body: 'Use a video up to 3 minutes, or start with the demo clip. The studio prepares a 1080p source for stills and a 720p file for AR.',
+    body: 'Use a video up to 3 minutes and at least 720p, or start with the demo clip. The studio prepares a 1080p source for stills and a 720p file for AR.',
   },
   {
     title: 'Choose the photo',
@@ -235,7 +237,7 @@ const LANDING_FAQ = [
   },
   {
     q: 'What video lengths and formats work?',
-    a: 'Clips up to 3 minutes in common phone formats. Longer videos are rejected before they reach the card.',
+    a: 'Clips up to 3 minutes and at least 720p, in common phone formats. Longer or smaller videos are rejected before they reach the card.',
   },
   {
     q: 'What card sizes can I print?',
@@ -840,13 +842,19 @@ function App() {
       return
     }
     try {
-      const duration = await probeVideoDuration(file)
-      if (Number.isFinite(duration) && duration > 180) {
+      const meta = await probeVideo(file)
+      if (Number.isFinite(meta.duration) && meta.duration > 180) {
         setActionError('Videos must be 3 minutes or shorter. Choose a shorter clip.')
         return
       }
+      if (meta.width && meta.height && Math.min(meta.width, meta.height) < 720) {
+        setActionError(
+          `This video is too small (${meta.width} × ${meta.height}). Use a video that is at least 720p.`,
+        )
+        return
+      }
     } catch {
-      // Some phone formats hide their duration until upload. Mux checks it again.
+      // Some phone formats hide metadata until upload. Mux checks it again.
     }
     setUploading(true)
     setUploadProgress(0)
@@ -1294,7 +1302,7 @@ function App() {
                     <span className="step">1</span>
                     <div>
                       <h2>Video</h2>
-                      <p className="muted small">Up to 3 minutes. Mux makes a 1080p source and a 720p MP4 for AR.</p>
+                      <p className="muted small">Up to 3 minutes, at least 720p. Mux makes a 1080p source and a 720p MP4 for AR.</p>
                     </div>
                   </div>
 
@@ -1367,8 +1375,8 @@ function App() {
                     </p>
                   )}
                   <p className="note">
-                    A new video clears the current photo and tracking target. Common phone formats
-                    are accepted.
+                    Videos must be at least 720p. A new video clears the current photo and tracking
+                    target. Common phone formats are accepted.
                   </p>
                 </section>
 

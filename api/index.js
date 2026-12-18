@@ -242,6 +242,7 @@ async function findExperienceByMuxAsset(db, assetId) {
 
 // src/worker/mux.ts
 var MAX_VIDEO_SECONDS = 180;
+var MIN_VIDEO_SHORT_SIDE = 720;
 var MUX_IMAGE_BASE = "https://image.mux.com";
 var MUX_API_BASE = "https://api.mux.com";
 var MUX_STREAM_BASE = "https://stream.mux.com";
@@ -376,7 +377,8 @@ async function syncExperienceVideo(env, db, experienceId) {
     status = "ready";
   } else if (mp4.skippedAll) {
     status = "error";
-    error = "Mux could not make a playable MP4 for this video. Try another file.";
+    const tooSmall = width !== null && height !== null && Math.min(width, height) < MIN_VIDEO_SHORT_SIDE;
+    error = tooSmall ? `This video is too small (${width} × ${height}). Use a video that is at least 720p.` : "Mux could not make a playable MP4 for this video. Try another file.";
   }
   await db.run(`UPDATE experiences
      SET video_status = ?, video_error = ?, mux_asset_id = ?, mux_playback_id = ?,

@@ -166,6 +166,9 @@ files go straight from the browser to Mux and do not pass through the function.
 
 ## Limits in version 1
 
+- Video must be at least 720p (720 pixels on the short side). Smaller clips cannot make the
+  720p MP4 for AR. The studio rejects them before upload. If the browser cannot read the
+  size, the server rejects them after upload with the same clear error message.
 - Portrait 3:4 photo window only. No landscape targets.
 - No customer accounts, analytics, print ordering, in-app QR scanner, or free
   design editor.

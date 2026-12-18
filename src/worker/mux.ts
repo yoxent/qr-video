@@ -4,6 +4,7 @@ import { getExperienceRow, type Database, type ExperienceRow } from './db'
 type MuxEnv = Pick<Env, 'MUX_TOKEN_ID' | 'MUX_TOKEN_SECRET'>
 
 const MAX_VIDEO_SECONDS = 180
+const MIN_VIDEO_SHORT_SIDE = 720
 export const MUX_IMAGE_BASE = 'https://image.mux.com'
 const MUX_API_BASE = 'https://api.mux.com'
 const MUX_STREAM_BASE = 'https://stream.mux.com'
@@ -218,7 +219,11 @@ export async function syncExperienceVideo(
     status = 'ready'
   } else if (mp4.skippedAll) {
     status = 'error'
-    error = 'Mux could not make a playable MP4 for this video. Try another file.'
+    const tooSmall =
+      width !== null && height !== null && Math.min(width, height) < MIN_VIDEO_SHORT_SIDE
+    error = tooSmall
+      ? `This video is too small (${width} × ${height}). Use a video that is at least 720p.`
+      : 'Mux could not make a playable MP4 for this video. Try another file.'
   }
 
   await db.run(

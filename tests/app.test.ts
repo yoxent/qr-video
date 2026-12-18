@@ -431,7 +431,7 @@ test('photo, target, publish, disable and public playback flow', async () => {
   expect((await call(`/api/public/experiences/${slug}`)).status).toBe(404)
 })
 
-test('Mux upload, frame picking, MP4 selection and overlong rejection work with mocked Mux', async () => {
+test('Mux upload, frame picking, MP4 selection, and overlong and low-resolution rejection work with mocked Mux', async () => {
   const muxEnv: Env = {
     ...env,
     MUX_TOKEN_ID: 'test-token-id',
@@ -477,8 +477,17 @@ test('Mux upload, frame picking, MP4 selection and overlong rejection work with 
     if (url === 'https://api.mux.com/video/v1/uploads/upload-long') {
       return json({ id: 'upload-long', asset_id: 'asset-long' })
     }
+    if (url === 'https://api.mux.com/video/v1/uploads/upload-edge') {
+      return json({ id: 'upload-edge', asset_id: 'asset-edge' })
+    }
     if (url === 'https://api.mux.com/video/v1/uploads/upload-pending') {
       return json({ id: 'upload-pending', asset_id: 'asset-pending' })
+    }
+    if (url === 'https://api.mux.com/video/v1/uploads/upload-small') {
+      return json({ id: 'upload-small', asset_id: 'asset-small' })
+    }
+    if (url === 'https://api.mux.com/video/v1/assets/asset-edge') {
+      return json({ ...asset(180), id: 'asset-edge' })
     }
     if (url === 'https://api.mux.com/video/v1/assets/asset-pending') {
       return json({
@@ -490,6 +499,14 @@ test('Mux upload, frame picking, MP4 selection and overlong rejection work with 
             { name: '720p.mp4', status: 'processing' },
           ],
         },
+      })
+    }
+    if (url === 'https://api.mux.com/video/v1/assets/asset-small') {
+      return json({
+        ...asset(8),
+        id: 'asset-small',
+        tracks: [{ type: 'video', max_width: 640, max_height: 360 }],
+        static_renditions: { files: [{ name: '720p.mp4', status: 'skipped' }] },
       })
     }
     if (url === 'https://api.mux.com/video/v1/assets/asset-long' && method === 'GET') {
@@ -576,11 +593,25 @@ test('Mux upload, frame picking, MP4 selection and overlong rejection work with 
     expect(rejected.video.mp4Url).toBeNull()
     expect(String(deletedAsset)).toBe('asset-long')
 
+    // Exactly 180 seconds is allowed; only videos over the limit are rejected.
+    const edge = await muxStatus('upload-edge')
+    expect(edge.video.status).toBe('ready')
+    expect(edge.video.mp4Url).toBe('https://stream.mux.com/play-1/720p.mp4')
+    expect(edge.video.width).toBe(1080)
+    expect(edge.video.height).toBe(1920)
+
     // Only a ready 720p MP4 is used for AR; another ready MP4 does not count.
     const pending = await muxStatus('upload-pending')
     expect(pending.video.status).toBe('processing')
     expect(pending.video.mp4Url).toBeNull()
     expect(pending.video.error).toBeNull()
+
+    const smallBody = await muxStatus('upload-small')
+    expect(smallBody.video.status).toBe('error')
+    expect(smallBody.video.error).toBe(
+      'This video is too small (640 × 360). Use a video that is at least 720p.',
+    )
+    expect(smallBody.video.mp4Url).toBeNull()
   } finally {
     globalThis.fetch = originalFetch
   }
