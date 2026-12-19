@@ -2,6 +2,7 @@ import { Hono, type Context, type Handler } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { isCropRect } from '../shared/crop'
 import { DEMO_EXPERIENCE, DEMO_SLUG, DEMO_VIDEO } from '../shared/demo'
+import { CARD_SIZES, getPhotoAspect, isLandscapeCard } from '../shared/layout'
 import type {
   CardSizeId,
   Experience,
@@ -369,7 +370,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
     const title =
       typeof body.title === 'string' && body.title.trim()
         ? body.title.trim()
-        : 'Untitled experience'
+        : 'Untitled project'
     const id = crypto.randomUUID()
     const now = Date.now()
     await c
@@ -386,10 +387,12 @@ export function createApp(authenticate: Authenticate = currentUser) {
     const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
     return row
       ? c.json({ experience: experienceFor(c, row) })
-      : c.json({ error: 'Experience not found.' }, 404)
+      : c.json({ error: 'Project not found.' }, 404)
   })
 
   app.patch('/api/experiences/:id', async (c) => {
+    const existing = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
+    if (!existing) return c.json({ error: 'Project not found.' }, 404)
     const body: unknown = await c.req.json().catch(() => null)
     if (!isRecord(body)) return c.json({ error: 'Invalid request.' }, 400)
     const allowed = ['title', 'mode', 'cardSize', 'theme', 'caption', 'fitMode']
@@ -413,7 +416,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
       values.push(body.mode as LayoutMode)
     }
     if ('cardSize' in body) {
-      if (!['4x6', '5x7', 'a6'].includes(body.cardSize as string)) {
+      if (!CARD_SIZES.some((size) => size.id === body.cardSize)) {
         return c.json({ error: 'Invalid card size.' }, 400)
       }
       sets.push('card_size = ?')
@@ -441,6 +444,16 @@ export function createApp(authenticate: Authenticate = currentUser) {
       values.push(body.fitMode as VideoFit)
     }
     if (!sets.length) return c.json({ error: 'Nothing to update.' }, 400)
+    // A new orientation changes the photo window shape (3:4 or 4:3), so the
+    // saved crop and tracking target no longer match.
+    const clearsTarget =
+      'cardSize' in body &&
+      isLandscapeCard(existing.card_size as CardSizeId) !==
+        isLandscapeCard(body.cardSize as CardSizeId)
+    if (clearsTarget) {
+      sets.push('target_meta = NULL', 'target_updated_at = NULL')
+      sets.push("status = CASE WHEN status = 'published' THEN 'draft' ELSE status END")
+    }
     sets.push('updated_at = ?')
     values.push(Date.now(), c.req.param('id'), c.get('user').id)
     const row = await c
@@ -449,9 +462,10 @@ export function createApp(authenticate: Authenticate = currentUser) {
         `UPDATE experiences SET ${sets.join(', ')} WHERE id = ? AND owner_sub = ? RETURNING ${EXPERIENCE_COLUMNS}`,
         values,
       )
+    if (row && clearsTarget) await c.get('files').delete(targetKey(row.id))
     return row
       ? c.json({ experience: experienceFor(c, row) })
-      : c.json({ error: 'Experience not found.' }, 404)
+      : c.json({ error: 'Project not found.' }, 404)
   })
 
   app.post('/api/experiences/:id/video-upload', async (c) => {
@@ -465,7 +479,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
       )
     }
     const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
-    if (!row) return c.json({ error: 'Experience not found.' }, 404)
+    if (!row) return c.json({ error: 'Project not found.' }, 404)
     const body: unknown = await c.req.json().catch(() => ({}))
     const fileName =
       isRecord(body) && typeof body.fileName === 'string' ? body.fileName.trim().slice(0, 200) : null
@@ -509,7 +523,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
 
   app.post('/api/experiences/:id/demo-video', async (c) => {
     const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
-    if (!row) return c.json({ error: 'Experience not found.' }, 404)
+    if (!row) return c.json({ error: 'Project not found.' }, 404)
     const now = Date.now()
     if (row.mux_asset_id) await deleteMuxAsset(c.env, row.mux_asset_id)
     await c
@@ -544,7 +558,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
 
   app.get('/api/experiences/:id/video-status', async (c) => {
     const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
-    if (!row) return c.json({ error: 'Experience not found.' }, 404)
+    if (!row) return c.json({ error: 'Project not found.' }, 404)
     const synced =
       row.video_provider === 'mux'
         ? await syncExperienceVideo(c.env, c.get('db'), row.id)
@@ -554,7 +568,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
 
   app.post('/api/experiences/:id/source', async (c) => {
     const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
-    if (!row) return c.json({ error: 'Experience not found.' }, 404)
+    if (!row) return c.json({ error: 'Project not found.' }, 404)
     const body: unknown = await c.req.json().catch(() => null)
     if (!isRecord(body)) return c.json({ error: 'Invalid request.' }, 400)
     const now = Date.now()
@@ -630,12 +644,16 @@ export function createApp(authenticate: Authenticate = currentUser) {
 
   app.put('/api/experiences/:id/target', async (c) => {
     const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
-    if (!row) return c.json({ error: 'Experience not found.' }, 404)
+    if (!row) return c.json({ error: 'Project not found.' }, 404)
     if (!row.source_kind) return c.json({ error: 'Add a photo or frame first.' }, 400)
     const body: unknown = await c.req.json().catch(() => null)
     if (!isRecord(body)) return c.json({ error: 'Invalid request.' }, 400)
-    if (!isCropRect(body.crop)) {
-      return c.json({ error: 'The photo window must be a 3:4 crop inside the image.' }, 400)
+    if (!isCropRect(body.crop, getPhotoAspect(row.card_size as CardSizeId))) {
+      const shape = isLandscapeCard(row.card_size as CardSizeId) ? '4:3 landscape' : '3:4 portrait'
+      return c.json(
+        { error: `The photo window must be a ${shape} crop inside the image.` },
+        400,
+      )
     }
     const quality = body.quality
     if (
@@ -683,7 +701,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
 
   app.get('/api/experiences/:id/asset/:kind', async (c) => {
     const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
-    if (!row) return c.json({ error: 'Experience not found.' }, 404)
+    if (!row) return c.json({ error: 'Project not found.' }, 404)
     const kind = c.req.param('kind')
     if (kind !== 'source' && kind !== 'target') return c.json({ error: 'Not found.' }, 404)
     const file = await c.get('files').get(kind === 'source' ? sourceKey(row.id) : targetKey(row.id))
@@ -698,7 +716,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
 
   app.post('/api/experiences/:id/publish', async (c) => {
     const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
-    if (!row) return c.json({ error: 'Experience not found.' }, 404)
+    if (!row) return c.json({ error: 'Project not found.' }, 404)
     const meta = parseTargetMeta(row.target_meta)
     if (row.video_status !== 'ready' || !row.mp4_url) {
       return c.json({ error: 'Wait for the video to finish processing first.' }, 400)
@@ -711,6 +729,12 @@ export function createApp(authenticate: Authenticate = currentUser) {
     }
     if (meta.quality.level === 'flat') {
       return c.json({ error: 'This photo has too little detail to track.' }, 400)
+    }
+    if (!isCropRect(meta.crop, getPhotoAspect(row.card_size as CardSizeId))) {
+      return c.json(
+        { error: 'The photo window does not match the card orientation. Save the photo window again.' },
+        400,
+      )
     }
     const [sourcePresent, targetPresent] = await Promise.all([
       c.get('files').head(sourceKey(row.id)),
@@ -734,9 +758,9 @@ export function createApp(authenticate: Authenticate = currentUser) {
 
   app.post('/api/experiences/:id/disable', async (c) => {
     const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
-    if (!row) return c.json({ error: 'Experience not found.' }, 404)
+    if (!row) return c.json({ error: 'Project not found.' }, 404)
     if (row.status !== 'published') {
-      return c.json({ error: 'Only a published experience can be disabled.' }, 400)
+      return c.json({ error: 'Only a published project can be disabled.' }, 400)
     }
     await c
       .get('db')
@@ -750,7 +774,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
 
   app.delete('/api/experiences/:id', async (c) => {
     const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
-    if (!row) return c.json({ error: 'Experience not found.' }, 404)
+    if (!row) return c.json({ error: 'Project not found.' }, 404)
     await Promise.all([
       c.get('files').delete(sourceKey(row.id)),
       c.get('files').delete(targetKey(row.id)),

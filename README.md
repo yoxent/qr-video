@@ -2,8 +2,8 @@
 
 Stillplay turns a photo card into a small AR screen. A creator uploads a
 video (up to 3 minutes), chooses a still image or a video frame, and makes a
-portrait card with a QR code. A viewer scans the QR, taps **Start camera**, and
-points the phone at the photo. The video plays over the photo window and follows
+portrait or landscape card with a QR code. A viewer scans the QR, taps **Start
+camera**, and points the phone at the photo. The video plays over the photo window and follows
 the card as it moves.
 
 Printing is optional for testing. The card PDF can be shown on a computer screen
@@ -12,8 +12,8 @@ and scanned from there. Paper gives the most reliable tracking.
 ## What is in the app
 
 - **Studio** at `/`: one signed-in creator manages projects, uploads video,
-  picks a frame or image, crops a 3:4 photo window, checks trackability, chooses
-  a layout, downloads print files, and publishes.
+  picks a frame or image, crops a 3:4 or 4:3 photo window, checks trackability,
+  chooses a layout, publishes, and downloads print files.
 - **Public AR page** at `/e/{slug}`: no sign-in, hidden from search engines,
   camera starts on a tap, video pauses when the card is lost and resumes when it
   is found, replay at the end, muted start with a **Tap for sound** button, and a
@@ -28,10 +28,12 @@ and scanned from there. Paper gives the most reliable tracking.
 
 - **Together**: photo and QR in separate panels of one piece.
 - **Front and back**: QR and caption on the front, photo and caption on the back.
-- Portrait sizes: 4 × 6 in, 5 × 7 in, and A6.
+- Portrait sizes: 4 × 6 in, 5 × 7 in, and A6 (3:4 photo window).
+- Landscape sizes: 6 × 4 in, 7 × 5 in, and A6 landscape (4:3 photo window).
+- Changing the card orientation clears the saved crop and tracking target.
 - Simple paper/border themes: Cream, White, Ink, Forest, Blush.
-- Downloads: separate 3:4 still PNG, QR SVG, QR PNG, 300-DPI card PNGs, print
-  PDF with bleed and crop marks, two-page front/back PDF, and a flip-alignment
+- Downloads: separate still PNG (3:4 or 4:3), QR SVG, QR PNG, 300-DPI card PNGs,
+  print PDF with bleed and crop marks, two-page front/back PDF, and a flip-alignment
   test sheet.
 - Print at **100% / Actual size**. Do not use “Fit to page”. Print the QR at
   least 25 mm (about 1 inch) wide and keep its blank margin.
@@ -64,8 +66,9 @@ and scanned from there. Paper gives the most reliable tracking.
   Frame picking uses Mux thumbnails, or a frame captured in the browser for the
   sample clip. The 3-minute limit is checked in the browser and again on the
   server; overlong assets are deleted.
-- **QR, tracking file, and print files**: QR codes, 3:4 crops, 480 × 640
-  grayscale luminance images, and print files are made in the browser with
+- **QR, tracking file, and print files**: QR codes, 3:4 or 4:3 crops, 480 × 640 or
+  640 × 480 grayscale luminance images, and print files are made in the browser
+  with
   `qrcode`, Canvas, and `pdf-lib`. The server assembles the 8th Wall target JSON
   and serves the luminance image.
 - **No reference site**: no name, URL, copy, asset, or visual style from the
@@ -260,7 +263,6 @@ files go straight from the browser to Mux and do not pass through the function.
 - Video must be at least 720p (720 pixels on the short side). Smaller clips cannot make the
   720p MP4 for AR. The studio rejects them before upload. If the browser cannot read the
   size, the server rejects them after upload with the same clear error message.
-- Portrait 3:4 photo window only. No landscape targets.
 - No customer accounts, analytics, print ordering, in-app QR scanner, or free
   design editor.
 - Web only for now. The public viewer data is plain JSON under

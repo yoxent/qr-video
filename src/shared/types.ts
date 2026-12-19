@@ -25,7 +25,7 @@ export type VideoStatus =
   | 'rejected'
 
 export type LayoutMode = 'together' | 'front_back'
-export type CardSizeId = '4x6' | '5x7' | 'a6'
+export type CardSizeId = '4x6' | '5x7' | 'a6' | '6x4' | '7x5' | 'a6l'
 export type ThemeId = 'cream' | 'white' | 'ink' | 'forest' | 'blush'
 export type VideoFit = 'fill' | 'fit'
 export type TargetQualityLevel = 'good' | 'weak' | 'flat'

@@ -1,13 +1,15 @@
 import type { CropRect } from './types'
 
 export const TARGET_ASPECT = 3 / 4
+export const LANDSCAPE_TARGET_ASPECT = 4 / 3
 
 const clamp = (value: number, min: number, max: number) =>
   Math.min(max, Math.max(min, value))
 
 /**
- * Pick a 3:4 crop from an image. zoom is 1..3. offsetX/offsetY are -1..1
- * and move the crop within the available space.
+ * Pick a crop at the given aspect (3:4 portrait by default, 4:3 for landscape).
+ * zoom is 1..3. offsetX/offsetY are -1..1 and move the crop within the
+ * available space.
  */
 export function cropFromView(
   width: number,
@@ -15,10 +17,11 @@ export function cropFromView(
   zoom = 1,
   offsetX = 0,
   offsetY = 0,
+  aspect = TARGET_ASPECT,
 ): CropRect {
   const safeZoom = clamp(zoom, 1, 3)
-  const baseW = Math.min(width, height * TARGET_ASPECT)
-  const baseH = baseW / TARGET_ASPECT
+  const baseW = Math.min(width, height * aspect)
+  const baseH = baseW / aspect
   const cropW = baseW / safeZoom
   const cropH = baseH / safeZoom
   const slackX = Math.max(0, width - cropW)
@@ -39,7 +42,7 @@ export function cropFromView(
   }
 }
 
-export function isCropRect(value: unknown): value is CropRect {
+export function isCropRect(value: unknown, aspect = TARGET_ASPECT): value is CropRect {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const c = value as Record<string, unknown>
   const keys = ['left', 'top', 'width', 'height', 'originalWidth', 'originalHeight']
@@ -54,5 +57,5 @@ export function isCropRect(value: unknown): value is CropRect {
   if (left < 0 || top < 0 || width <= 0 || height <= 0 || ow <= 0 || oh <= 0) return false
   if (left + width > ow + 1 || top + height > oh + 1) return false
   const ratio = width / height
-  return Math.abs(ratio - TARGET_ASPECT) < 0.02
+  return Math.abs(ratio - aspect) < Math.max(0.02, 0.02 * aspect)
 }

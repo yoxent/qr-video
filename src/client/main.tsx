@@ -1,9 +1,15 @@
 import { createAuthClient } from 'better-auth/react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import { cropFromView } from '../shared/crop'
 import { DEMO_EXPERIENCE } from '../shared/demo'
-import { CARD_SIZES, THEMES } from '../shared/layout'
+import {
+  LANDSCAPE_CARD_SIZES,
+  PORTRAIT_CARD_SIZES,
+  THEMES,
+  getPhotoAspect,
+  isLandscapeCard,
+} from '../shared/layout'
 import { makeQrMatrix } from '../shared/qr'
 import type {
   CardSizeId,
@@ -38,6 +44,49 @@ import './style.css'
 const authClient = createAuthClient()
 const SIGN_IN_ERROR = 'This Google account is not allowed to sign in.'
 const SIGN_IN_RETRY = 'Sign-in failed. Please try again.'
+
+type ActionErrorSection =
+  | 'title'
+  | 'video'
+  | 'photo'
+  | 'crop'
+  | 'layout'
+  | 'publish'
+  | 'copy'
+  | 'downloads'
+  | 'test'
+
+type StepId = 'video' | 'photo' | 'layout' | 'publish' | 'downloads' | 'test'
+
+const STEPS: { id: StepId; num: string; label: string }[] = [
+  { id: 'video', num: '1', label: 'Video' },
+  { id: 'photo', num: '2', label: 'Photo' },
+  { id: 'layout', num: '3', label: 'Layout' },
+  { id: 'publish', num: '4', label: 'Publish' },
+  { id: 'downloads', num: '5', label: 'Downloads' },
+  { id: 'test', num: 'AR', label: 'Test' },
+]
+
+const ORIENTATION_PARTNER: Record<CardSizeId, CardSizeId> = {
+  '4x6': '6x4',
+  '5x7': '7x5',
+  a6: 'a6l',
+  '6x4': '4x6',
+  '7x5': '5x7',
+  a6l: 'a6',
+}
+
+/** Scroll so the step panel starts just below the sticky tab bar. */
+function scrollToStepTop(step: StepId, tabs: HTMLDivElement | null) {
+  const panel = document.getElementById(`step-panel-${step}`)
+  if (!tabs || !panel) return
+  const gap = parseFloat(getComputedStyle(tabs.parentElement ?? tabs).rowGap) || 0
+  const panelTop = panel.getBoundingClientRect().top + window.scrollY
+  window.scrollTo({
+    top: Math.max(0, panelTop - tabs.offsetHeight - gap - 8),
+    behavior: 'instant',
+  })
+}
 
 function callbackErrorFromUrl(): string {
   const url = new URL(window.location.href)
@@ -235,7 +284,7 @@ const LANDING_STEPS = [
   },
   {
     title: 'Choose the photo',
-    body: 'Upload an image or pick a frame from the video. Crop to a 3:4 window and check that the photo has enough detail to track.',
+    body: 'Upload an image or pick a frame from the video. Crop to a 3:4 or 4:3 window and check that the photo has enough detail to track.',
   },
   {
     title: 'Print and scan',
@@ -281,7 +330,7 @@ const LANDING_FAQ = [
   },
   {
     q: 'What card sizes can I print?',
-    a: 'Portrait cards in 4 × 6 in, 5 × 7 in, and A6, with simple paper colours and an optional short caption.',
+    a: 'Portrait and landscape cards in 4 × 6 in, 5 × 7 in, and A6. Landscape cards use a 4:3 photo window. All sizes include simple paper colours and an optional short caption.',
   },
 ]
 
@@ -453,7 +502,7 @@ function Landing({ session, error }: { session: Session | null; error: string })
             </div>
             <div className="landing-spec">
               <strong>5 × 7 in</strong>
-              <span>Larger portrait card</span>
+              <span>Portrait or landscape</span>
             </div>
             <div className="landing-spec">
               <strong>A6</strong>
@@ -542,7 +591,10 @@ function App() {
   const [experiences, setExperiences] = useState<Experience[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [error, setError] = useState<string>(() => callbackErrorFromUrl())
-  const [actionError, setActionError] = useState('')
+  const [actionError, setActionError] = useState<{
+    section: ActionErrorSection
+    message: string
+  } | null>(null)
   const [creating, setCreating] = useState(false)
 
   const [uploading, setUploading] = useState(false)
@@ -552,6 +604,17 @@ function App() {
   const [publishBusy, setPublishBusy] = useState(false)
   const [downloadBusy, setDownloadBusy] = useState('')
   const [copied, setCopied] = useState(false)
+  const [patchState, setPatchState] = useState<
+    Partial<Record<'title' | 'layout', 'saving' | 'saved'>>
+  >({})
+  const patchPending = useRef<Record<'title' | 'layout', number>>({ title: 0, layout: 0 })
+  const patchSavedTimers = useRef<Record<'title' | 'layout', number | null>>({
+    title: null,
+    layout: null,
+  })
+  const [activeStep, setActiveStep] = useState<StepId>('video')
+  const stepTabsRef = useRef<HTMLDivElement>(null)
+  const scrollToTabsOnStepChange = useRef(false)
 
   const [frameTime, setFrameTime] = useState(0.5)
   const [framePreviewTime, setFramePreviewTime] = useState(0.5)
@@ -576,6 +639,8 @@ function App() {
 
   const cropCanvasRef = useRef<HTMLCanvasElement>(null)
   const videoPreviewRef = useRef<HTMLVideoElement>(null)
+  const videoFileInputRef = useRef<HTMLInputElement>(null)
+  const imageFileInputRef = useRef<HTMLInputElement>(null)
 
   const experience = experiences.find((item) => item.id === selectedId) ?? null
   const videoReady = Boolean(
@@ -614,9 +679,37 @@ function App() {
   }, [])
 
   useEffect(() => {
-    setActionError('')
+    setActionError(null)
     setCopied(false)
+    setActiveStep('video')
+    window.scrollTo({ top: 0, behavior: 'instant' })
+    setPatchState({})
+    patchPending.current = { title: 0, layout: 0 }
+    for (const key of ['title', 'layout'] as const) {
+      const timer = patchSavedTimers.current[key]
+      if (timer !== null) window.clearTimeout(timer)
+      patchSavedTimers.current[key] = null
+    }
   }, [experience?.id])
+
+  // After a step change, show the new panel from its top and keep the active tab in view.
+  useEffect(() => {
+    const tabs = stepTabsRef.current
+    if (!tabs) return
+    if (scrollToTabsOnStepChange.current) {
+      scrollToTabsOnStepChange.current = false
+      scrollToStepTop(activeStep, tabs)
+    }
+    const tab = document.getElementById(`step-tab-${activeStep}`)
+    if (!tab) return
+    const tabRect = tab.getBoundingClientRect()
+    const tabsRect = tabs.getBoundingClientRect()
+    if (tabRect.left < tabsRect.left) {
+      tabs.scrollLeft -= tabsRect.left - tabRect.left + 8
+    } else if (tabRect.right > tabsRect.right) {
+      tabs.scrollLeft += tabRect.right - tabsRect.right + 8
+    }
+  }, [activeStep])
 
   useEffect(() => {
     setTitleDraft(experience?.title ?? '')
@@ -667,7 +760,12 @@ function App() {
         setOffsetX(0)
         setOffsetY(0)
       } catch {
-        if (live) setActionError('Could not load the photo. Try adding it again.')
+        if (live) {
+          setActionError({
+            section: 'photo',
+            message: 'Could not load the photo. Try adding it again.',
+          })
+        }
       }
     })()
     return () => {
@@ -675,7 +773,10 @@ function App() {
     }
   }, [experience?.id, sourceHasSource, sourceUpdatedAt])
 
-  // Compute the live 3:4 crop and its trackability check.
+  const cardLandscape = experience ? isLandscapeCard(experience.layout.cardSize) : false
+  const cardPhotoAspect = getPhotoAspect(experience?.layout.cardSize ?? '4x6')
+
+  // Compute the live crop (3:4 portrait or 4:3 landscape) and its trackability check.
   useEffect(() => {
     if (!sourceImage) {
       setCropResult(null)
@@ -687,10 +788,11 @@ function App() {
       zoom,
       offsetX,
       offsetY,
+      cardPhotoAspect,
     )
     const result = makeLuminance(sourceImage, crop)
     setCropResult({ crop, quality: result.quality, luminanceDataUrl: result.dataUrl })
-  }, [sourceImage, zoom, offsetX, offsetY])
+  }, [sourceImage, zoom, offsetX, offsetY, cardPhotoAspect])
 
   // Draw the cropped preview after the canvas is mounted or the crop changes.
   useEffect(() => {
@@ -764,6 +866,7 @@ function App() {
   const cropMatches = Boolean(
     savedCrop && cropResult && JSON.stringify(savedCrop) === JSON.stringify(cropResult.crop),
   )
+  const cropOutOfDate = Boolean(experience?.target.hasTarget && cropResult && !cropMatches)
 
   const printOptions: PrintOptions | null = useMemo(() => {
     if (!experience) return null
@@ -793,7 +896,13 @@ function App() {
     setPreviewBusy(true)
     void (async () => {
       try {
-        const { canvas } = await makeCroppedPhoto(sourceImage, savedCrop, 600, 800)
+        const landscape = savedCrop.width > savedCrop.height
+        const { canvas } = await makeCroppedPhoto(
+          sourceImage,
+          savedCrop,
+          landscape ? 800 : 600,
+          landscape ? 600 : 800,
+        )
         const assets: PrintAssets = {
           photo: canvas,
           photoJpeg: new Uint8Array(),
@@ -844,17 +953,77 @@ function App() {
     }
   }
 
-  async function patchExperience(patch: Record<string, unknown>) {
-    if (!experience) return
-    setActionError('')
+  async function patchExperience(
+    patch: Record<string, unknown>,
+    section: ActionErrorSection = 'layout',
+  ) {
+    if (!experience) return false
+    const feedback = section === 'title' || section === 'layout' ? section : null
+    if (feedback) {
+      patchPending.current[feedback] += 1
+      const timer = patchSavedTimers.current[feedback]
+      if (timer !== null) {
+        window.clearTimeout(timer)
+        patchSavedTimers.current[feedback] = null
+      }
+      setPatchState((previous) => ({ ...previous, [feedback]: 'saving' }))
+    }
+    setActionError(null)
     try {
       const result = await request<{ experience: Experience }>(
         `/api/experiences/${experience.id}`,
         jsonInit('PATCH', patch),
       )
       updateExperience(result.experience)
+      if (feedback) {
+        patchPending.current[feedback] = Math.max(0, patchPending.current[feedback] - 1)
+        if (patchPending.current[feedback] === 0) {
+          setPatchState((previous) => ({ ...previous, [feedback]: 'saved' }))
+          patchSavedTimers.current[feedback] = window.setTimeout(() => {
+            patchSavedTimers.current[feedback] = null
+            setPatchState((previous) => ({ ...previous, [feedback]: undefined }))
+          }, 2000)
+        }
+      }
+      return true
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : 'Could not save that change.')
+      if (feedback) {
+        patchPending.current[feedback] = Math.max(0, patchPending.current[feedback] - 1)
+        if (patchPending.current[feedback] === 0) {
+          setPatchState((previous) => ({ ...previous, [feedback]: undefined }))
+        }
+      }
+      setActionError({
+        section,
+        message: e instanceof Error ? e.message : 'Could not save that change.',
+      })
+      return false
+    }
+  }
+
+  function sizeForOrientation(landscape: boolean): CardSizeId {
+    if (!experience) return landscape ? '6x4' : '4x6'
+    const current = experience.layout.cardSize
+    return isLandscapeCard(current) === landscape ? current : ORIENTATION_PARTNER[current]
+  }
+
+  async function changeCardSize(next: CardSizeId) {
+    if (!experience || next === experience.layout.cardSize) return
+    const nextLandscape = isLandscapeCard(next)
+    const orientationChanged = nextLandscape !== isLandscapeCard(experience.layout.cardSize)
+    if (orientationChanged && experience.target.hasTarget) {
+      const offline =
+        experience.status === 'published'
+          ? ' The public page goes offline until you publish again.'
+          : ''
+      const ok = window.confirm(
+        `The photo window changes to ${nextLandscape ? 'landscape 4:3' : 'portrait 3:4'}. This clears the saved crop and the tracking target.${offline} Continue?`,
+      )
+      if (!ok) return
+    }
+    const saved = await patchExperience({ cardSize: next })
+    if (saved && orientationChanged && experience.source.hasSource && activeStep !== 'photo') {
+      goToStep('photo')
     }
   }
 
@@ -865,7 +1034,7 @@ function App() {
       setTitleDraft(experience.title)
       return
     }
-    if (next !== experience.title) await patchExperience({ title: next })
+    if (next !== experience.title) await patchExperience({ title: next }, 'title')
   }
 
   async function saveCaption() {
@@ -874,28 +1043,55 @@ function App() {
     if (next !== experience.layout.caption) await patchExperience({ caption: next })
   }
 
+  function confirmReplace(kind: 'video' | 'photo'): boolean {
+    if (!experience) return true
+    const hasTarget = experience.target.hasTarget
+    if (!hasTarget && !experience.source.hasSource) return true
+    const offline =
+      experience.status === 'published'
+        ? ' The public page goes offline until you publish again.'
+        : ''
+    const what = hasTarget
+      ? kind === 'video'
+        ? 'clears the current photo, the saved crop, and the tracking target'
+        : 'clears the saved crop and the tracking target'
+      : kind === 'video'
+        ? 'clears the current photo and any crop edits'
+        : 'replaces the current photo and clears any crop edits'
+    const lead = kind === 'video' ? 'A new video ' : 'A new photo '
+    return window.confirm(`${lead}${what}.${offline} Continue?`)
+  }
+
   async function handleVideoFile(file: File) {
     if (!experience || uploading) return
-    setActionError('')
+    setActionError(null)
     if (file.size > 2 * 1024 * 1024 * 1024) {
-      setActionError('That video is larger than 2 GB. Use a shorter or smaller file.')
+      setActionError({
+        section: 'video',
+        message: 'That video is larger than 2 GB. Use a shorter or smaller file.',
+      })
       return
     }
     try {
       const meta = await probeVideo(file)
       if (Number.isFinite(meta.duration) && meta.duration > 180) {
-        setActionError('Videos must be 3 minutes or shorter. Choose a shorter clip.')
+        setActionError({
+          section: 'video',
+          message: 'Videos must be 3 minutes or shorter. Choose a shorter clip.',
+        })
         return
       }
       if (meta.width && meta.height && Math.min(meta.width, meta.height) < 720) {
-        setActionError(
-          `This video is too small (${meta.width} × ${meta.height}). Use a video that is at least 720p.`,
-        )
+        setActionError({
+          section: 'video',
+          message: `This video is too small (${meta.width} × ${meta.height}). Use a video that is at least 720p.`,
+        })
         return
       }
     } catch {
       // Some phone formats hide metadata until upload. Mux checks it again.
     }
+    if (!confirmReplace('video')) return
     setUploading(true)
     setUploadProgress(0)
     try {
@@ -910,7 +1106,10 @@ function App() {
       )
       updateExperience(status.experience)
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : 'The video upload failed.')
+      setActionError({
+        section: 'video',
+        message: e instanceof Error ? e.message : 'The video upload failed.',
+      })
     } finally {
       setUploading(false)
     }
@@ -918,7 +1117,8 @@ function App() {
 
   async function useDemoVideo() {
     if (!experience) return
-    setActionError('')
+    if (!confirmReplace('video')) return
+    setActionError(null)
     try {
       const result = await request<{ experience: Experience }>(
         `/api/experiences/${experience.id}/demo-video`,
@@ -926,23 +1126,30 @@ function App() {
       )
       updateExperience(result.experience)
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : 'Could not load the demo clip.')
+      setActionError({
+        section: 'video',
+        message: e instanceof Error ? e.message : 'Could not load the demo clip.',
+      })
     }
   }
 
   async function handleImageFile(file: File) {
     if (!experience || sourceBusy) return
     setSourceBusy(true)
-    setActionError('')
+    setActionError(null)
     try {
       const dataUrl = await fileToJpegDataUrl(file)
+      if (!confirmReplace('photo')) return
       const result = await request<{ experience: Experience }>(
         `/api/experiences/${experience.id}/source`,
         jsonInit('POST', { kind: 'image', dataUrl }),
       )
       updateExperience(result.experience)
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : 'Could not use that image.')
+      setActionError({
+        section: 'photo',
+        message: e instanceof Error ? e.message : 'Could not use that image.',
+      })
     } finally {
       setSourceBusy(false)
     }
@@ -951,19 +1158,23 @@ function App() {
   async function useDemoPhoto() {
     if (!experience || sourceBusy) return
     setSourceBusy(true)
-    setActionError('')
+    setActionError(null)
     try {
       const response = await fetch('/demo/target.png')
       if (!response.ok) throw new Error('The demo photo could not be loaded.')
       const blob = await response.blob()
       const dataUrl = await fileToJpegDataUrl(new File([blob], 'demo-photo.png', { type: 'image/png' }))
+      if (!confirmReplace('photo')) return
       const result = await request<{ experience: Experience }>(
         `/api/experiences/${experience.id}/source`,
         jsonInit('POST', { kind: 'image', dataUrl }),
       )
       updateExperience(result.experience)
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : 'Could not use the demo photo.')
+      setActionError({
+        section: 'photo',
+        message: e instanceof Error ? e.message : 'Could not use the demo photo.',
+      })
     } finally {
       setSourceBusy(false)
     }
@@ -971,8 +1182,9 @@ function App() {
 
   async function useFrame() {
     if (!experience || sourceBusy) return
+    if (!confirmReplace('photo')) return
     setSourceBusy(true)
-    setActionError('')
+    setActionError(null)
     try {
       let dataUrl: string | undefined
       if (!experience.video.playbackId) {
@@ -986,7 +1198,10 @@ function App() {
       )
       updateExperience(result.experience)
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : 'Could not use that frame.')
+      setActionError({
+        section: 'photo',
+        message: e instanceof Error ? e.message : 'Could not use that frame.',
+      })
     } finally {
       setSourceBusy(false)
     }
@@ -996,7 +1211,7 @@ function App() {
     if (!experience || !cropResult || targetBusy) return
     if (cropResult.quality.level === 'flat') return
     setTargetBusy(true)
-    setActionError('')
+    setActionError(null)
     try {
       const result = await request<{ experience: Experience }>(
         `/api/experiences/${experience.id}/target`,
@@ -1008,7 +1223,10 @@ function App() {
       )
       updateExperience(result.experience)
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : 'Could not save the photo window.')
+      setActionError({
+        section: 'crop',
+        message: e instanceof Error ? e.message : 'Could not save the photo window.',
+      })
     } finally {
       setTargetBusy(false)
     }
@@ -1017,7 +1235,7 @@ function App() {
   async function publish() {
     if (!experience || publishBusy) return
     setPublishBusy(true)
-    setActionError('')
+    setActionError(null)
     try {
       const result = await request<{ experience: Experience }>(
         `/api/experiences/${experience.id}/publish`,
@@ -1025,7 +1243,10 @@ function App() {
       )
       updateExperience(result.experience)
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : 'Could not publish this experience.')
+      setActionError({
+        section: 'publish',
+        message: e instanceof Error ? e.message : 'Could not publish this project.',
+      })
     } finally {
       setPublishBusy(false)
     }
@@ -1034,7 +1255,7 @@ function App() {
   async function disable() {
     if (!experience || publishBusy) return
     setPublishBusy(true)
-    setActionError('')
+    setActionError(null)
     try {
       const result = await request<{ experience: Experience }>(
         `/api/experiences/${experience.id}/disable`,
@@ -1042,7 +1263,10 @@ function App() {
       )
       updateExperience(result.experience)
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : 'Could not disable this experience.')
+      setActionError({
+        section: 'publish',
+        message: e instanceof Error ? e.message : 'Could not disable this project.',
+      })
     } finally {
       setPublishBusy(false)
     }
@@ -1051,14 +1275,17 @@ function App() {
   async function removeExperience() {
     if (!experience) return
     if (!window.confirm(`Delete “${experience.title}”? This cannot be undone.`)) return
-    setActionError('')
+    setActionError(null)
     try {
       await request(`/api/experiences/${experience.id}`, { method: 'DELETE' })
       const remaining = experiences.filter((item) => item.id !== experience.id)
       setExperiences(remaining)
       setSelectedId(remaining[0]?.id ?? null)
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : 'Could not delete this project.')
+      setActionError({
+        section: 'title',
+        message: e instanceof Error ? e.message : 'Could not delete this project.',
+      })
     }
   }
 
@@ -1069,24 +1296,40 @@ function App() {
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1800)
     } catch {
-      setActionError('Could not copy the link. Select and copy it instead.')
+      setActionError({
+        section: 'copy',
+        message: 'Could not copy the link. Select and copy it instead.',
+      })
     }
   }
 
   async function withFullAssets<T>(fn: (assets: PrintAssets) => Promise<T>): Promise<T> {
     if (!sourceImage || !savedCrop || !qrUrl) throw new Error('Save the photo window first.')
-    const { canvas, jpegBytes } = await makeCroppedPhoto(sourceImage, savedCrop, 1200, 1600)
+    const landscape = savedCrop.width > savedCrop.height
+    const { canvas, jpegBytes } = await makeCroppedPhoto(
+      sourceImage,
+      savedCrop,
+      landscape ? 1600 : 1200,
+      landscape ? 1200 : 1600,
+    )
     return fn({ photo: canvas, photoJpeg: jpegBytes, qr: makeQrMatrix(qrUrl) })
   }
 
-  async function runDownload(key: string, fn: () => Promise<void>) {
+  async function runDownload(
+    key: string,
+    fn: () => Promise<void>,
+    section: ActionErrorSection = 'downloads',
+  ) {
     if (downloadBusy) return
     setDownloadBusy(key)
-    setActionError('')
+    setActionError(null)
     try {
       await fn()
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : 'Could not make that download.')
+      setActionError({
+        section,
+        message: e instanceof Error ? e.message : 'Could not make that download.',
+      })
     } finally {
       setDownloadBusy('')
     }
@@ -1095,7 +1338,8 @@ function App() {
   function downloadStill() {
     void runDownload('still', async () => {
       await withFullAssets(async (assets) => {
-        downloadBlob(await stillPngBlob(assets), 'still-3x4.png')
+        const landscape = assets.photo.width > assets.photo.height
+        downloadBlob(await stillPngBlob(assets), landscape ? 'still-4x3.png' : 'still-3x4.png')
       })
     })
   }
@@ -1171,7 +1415,7 @@ function App() {
         assets,
       )
       downloadBlob(bytesToBlob(bytes, 'application/pdf'), 'demo-card.pdf')
-    })
+    }, 'test')
   }
 
   const quality = experience?.target.meta?.quality ?? null
@@ -1202,6 +1446,49 @@ function App() {
     return <Landing session={session} error={error} />
   }
 
+  const stepError = (section: ActionErrorSection) =>
+    actionError?.section === section ? (
+      <p role="alert" className="error">
+        {actionError.message}
+      </p>
+    ) : null
+
+  const activeStepIndex = STEPS.findIndex((step) => step.id === activeStep)
+  const previousStep = activeStepIndex > 0 ? STEPS[activeStepIndex - 1] : null
+  const nextStep = activeStepIndex < STEPS.length - 1 ? STEPS[activeStepIndex + 1] : null
+  const isPublished = experience?.status === 'published'
+  const photoDone = Boolean(quality && quality.level !== 'flat' && experience?.target.hasTarget)
+  const stepDone: Record<StepId, boolean> = {
+    video: videoReady,
+    photo: photoDone,
+    layout: false,
+    publish: isPublished,
+    downloads: isPublished,
+    test: false,
+  }
+
+  function goToStep(step: StepId) {
+    if (step === activeStep) {
+      scrollToStepTop(step, stepTabsRef.current)
+      return
+    }
+    scrollToTabsOnStepChange.current = true
+    setActiveStep(step)
+  }
+
+  function handleTabKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    let next = -1
+    if (event.key === 'ArrowRight') next = (activeStepIndex + 1) % STEPS.length
+    else if (event.key === 'ArrowLeft') next = (activeStepIndex - 1 + STEPS.length) % STEPS.length
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = STEPS.length - 1
+    if (next < 0) return
+    event.preventDefault()
+    const id = STEPS[next]!.id
+    goToStep(id)
+    document.getElementById(`step-tab-${id}`)?.focus()
+  }
+
   return (
     <main className="studio">
       <header className="topbar">
@@ -1209,6 +1496,15 @@ function App() {
           Stillplay <span>Studio</span>
         </a>
         <div className="account">
+          {enabled && experience && (
+            <button
+              className="secondary topbar-new"
+              onClick={() => void createExperience()}
+              disabled={creating}
+            >
+              {creating ? 'Creating…' : 'New project'}
+            </button>
+          )}
           {session?.mode === 'local' ? (
             <span className="badge">Local preview</span>
           ) : session?.user ? (
@@ -1225,22 +1521,25 @@ function App() {
           ) : null}
         </div>
       </header>
-
-      <div className="hero">
-        <div>
-          <span className="eyebrow">Photo cards that play video</span>
-          <h1>Make a printed photo come alive.</h1>
-          <p>
-            Upload a clip, choose a still, and print a card. When someone scans the QR and points
-            their phone at the photo, the video plays on top of it.
-          </p>
+      {experience ? (
+        <h1 className="sr-only">Stillplay studio</h1>
+      ) : (
+        <div className="hero">
+          <div>
+            <span className="eyebrow">Photo cards that play video</span>
+            <h1>Make a printed photo come alive.</h1>
+            <p>
+              Upload a clip, choose a still, and print a card. When someone scans the QR and points
+              their phone at the photo, the video plays on top of it.
+            </p>
+          </div>
+          {enabled && (
+            <button className="primary" onClick={() => void createExperience()} disabled={creating}>
+              {creating ? 'Creating…' : 'New project'}
+            </button>
+          )}
         </div>
-        {enabled && (
-          <button className="primary" onClick={() => void createExperience()} disabled={creating}>
-            {creating ? 'Creating…' : 'New experience'}
-          </button>
-        )}
-      </div>
+      )}
 
       {session?.mode === 'local' && (
         <p className="notice">
@@ -1276,6 +1575,7 @@ function App() {
                     <button
                       className={`project-item ${item.id === selectedId ? 'active' : ''}`}
                       onClick={() => setSelectedId(item.id)}
+                      aria-current={item.id === selectedId ? 'true' : undefined}
                     >
                       <span className="project-title">{item.title}</span>
                       <span className="project-meta">
@@ -1298,14 +1598,11 @@ function App() {
             {!experience ? (
               <section className="panel empty-state">
                 <span className="eyebrow">Start here</span>
-                <h2>Create your first experience</h2>
+                <h2>No projects yet</h2>
                 <p>
-                  Add a video, pick a still, and print a card. You can test the AR view with the
-                  demo clip before you add Mux keys.
+                  Use New project to add a video, pick a still, and print a card. You can test the
+                  AR view with the demo clip before you add Mux keys.
                 </p>
-                <button className="primary" onClick={() => void createExperience()} disabled={creating}>
-                  {creating ? 'Creating…' : 'New experience'}
-                </button>
               </section>
             ) : (
               <>
@@ -1320,6 +1617,17 @@ function App() {
                       onBlur={() => void saveTitle()}
                     />
                     <StatusBadge experience={experience} />
+                    <span
+                      className={`save-state ${patchState.title === 'saved' ? 'saved' : ''}`}
+                      role="status"
+                      aria-live="polite"
+                    >
+                      {patchState.title === 'saving'
+                        ? 'Saving…'
+                        : patchState.title === 'saved'
+                          ? 'Saved'
+                          : ''}
+                    </span>
                   </div>
                   <div className="project-head-actions">
                     <span className="muted small">
@@ -1329,22 +1637,52 @@ function App() {
                       Delete project
                     </button>
                   </div>
+                  {stepError('title')}
                 </section>
 
-                {actionError && (
-                  <p role="alert" className="error">
-                    {actionError}
-                  </p>
-                )}
+                <div
+                  className="step-tabs"
+                  role="tablist"
+                  aria-label="Studio steps"
+                  ref={stepTabsRef}
+                  onKeyDown={handleTabKeyDown}
+                >
+                  {STEPS.map((step) => {
+                    const selected = activeStep === step.id
+                    const done = stepDone[step.id]
+                    return (
+                      <button
+                        key={step.id}
+                        id={`step-tab-${step.id}`}
+                        type="button"
+                        role="tab"
+                        aria-selected={selected}
+                        aria-controls={`step-panel-${step.id}`}
+                        tabIndex={selected ? 0 : -1}
+                        className={`step-tab ${selected ? 'active' : ''} ${done ? 'done' : ''}`}
+                        onClick={() => goToStep(step.id)}
+                      >
+                        <span className="step-tab-num" aria-hidden="true">
+                          {done ? '✓' : step.num}
+                        </span>
+                        <span>{step.label}</span>
+                      </button>
+                    )
+                  })}
+                </div>
 
-                <section className="panel">
+                <section
+                  className="panel"
+                  role="tabpanel"
+                  id="step-panel-video"
+                  aria-labelledby="step-tab-video"
+                  hidden={activeStep !== 'video'}
+                >
                   <div className="panel-head">
-                    <span className="step">1</span>
-                    <div>
-                      <h2>Video</h2>
-                      <p className="muted small">Up to 3 minutes, at least 720p. Mux makes a 1080p source and a 720p MP4 for AR.</p>
-                    </div>
+                    <h2>Video</h2>
+                    <p className="muted small">Up to 3 minutes, at least 720p. Mux makes a 1080p source and a 720p MP4 for AR.</p>
                   </div>
+                  {stepError('video')}
 
                   {experience.video.status === 'ready' && experience.video.mp4Url && (
                     <div className="video-ready">
@@ -1389,20 +1727,27 @@ function App() {
                   )}
 
                   <div className="button-row">
-                    <label className={`button ${!session?.mux || uploading ? 'disabled' : ''}`}>
+                    <button
+                      type="button"
+                      className="button"
+                      onClick={() => videoFileInputRef.current?.click()}
+                      disabled={!session?.mux || uploading}
+                    >
                       {uploading ? 'Uploading…' : 'Upload video'}
-                      <input
-                        type="file"
-                        accept="video/*,.mov,.mp4,.m4v,.webm,.3gp,.mkv"
-                        hidden
-                        disabled={!session?.mux || uploading}
-                        onChange={(event) => {
-                          const file = event.target.files?.[0]
-                          event.target.value = ''
-                          if (file) void handleVideoFile(file)
-                        }}
-                      />
-                    </label>
+                    </button>
+                    <input
+                      ref={videoFileInputRef}
+                      type="file"
+                      accept="video/*,.mov,.mp4,.m4v,.webm,.3gp,.mkv"
+                      hidden
+                      tabIndex={-1}
+                      disabled={!session?.mux || uploading}
+                      onChange={(event) => {
+                        const file = event.target.files?.[0]
+                        event.target.value = ''
+                        if (file) void handleVideoFile(file)
+                      }}
+                    />
                     <button className="secondary" onClick={() => void useDemoVideo()} disabled={uploading}>
                       Use demo clip
                     </button>
@@ -1420,22 +1765,49 @@ function App() {
                   </p>
                 </section>
 
-                <section className="panel">
+                <section
+                  className="panel"
+                  role="tabpanel"
+                  id="step-panel-photo"
+                  aria-labelledby="step-tab-photo"
+                  hidden={activeStep !== 'photo'}
+                >
                   <div className="panel-head">
-                    <span className="step">2</span>
-                    <div>
-                      <h2>Photo and tracking target</h2>
-                      <p className="muted small">
-                        Pick a frame or upload an image. Crop it to a portrait 3:4 window. The QR
-                        stays outside this window.
-                      </p>
-                    </div>
+                    <h2>Photo and tracking target</h2>
+                    <p className="muted small">
+                      Pick a frame or upload an image. Crop it to the{' '}
+                      {cardLandscape ? 'landscape 4:3' : 'portrait 3:4'} window. The QR stays
+                      outside this window.
+                    </p>
                   </div>
+                  {stepError('photo')}
 
                   {!videoReady ? (
                     <p className="muted">Add a video first.</p>
                   ) : (
                     <>
+                      <div className="orientation-row">
+                        <span className="label">Photo window</span>
+                        <div className="segmented">
+                          <button
+                            type="button"
+                            className={!cardLandscape ? 'active' : ''}
+                            aria-pressed={!cardLandscape}
+                            onClick={() => void changeCardSize(sizeForOrientation(false))}
+                          >
+                            Portrait 3:4
+                          </button>
+                          <button
+                            type="button"
+                            className={cardLandscape ? 'active' : ''}
+                            aria-pressed={cardLandscape}
+                            onClick={() => void changeCardSize(sizeForOrientation(true))}
+                          >
+                            Landscape 4:3
+                          </button>
+                        </div>
+                      </div>
+
                       <div className="source-actions">
                         <div className="frame-picker">
                           <label htmlFor="frame-time" className="label">
@@ -1478,20 +1850,27 @@ function App() {
                         <div className="image-picker">
                           <span className="label">Or use an image</span>
                           <div className="button-row">
-                            <label className={`button ${sourceBusy ? 'disabled' : ''}`}>
+                            <button
+                              type="button"
+                              className="button"
+                              onClick={() => imageFileInputRef.current?.click()}
+                              disabled={sourceBusy}
+                            >
                               Upload image
-                              <input
-                                type="file"
-                                accept="image/jpeg,image/png,image/webp,image/*"
-                                hidden
-                                disabled={sourceBusy}
-                                onChange={(event) => {
-                                  const file = event.target.files?.[0]
-                                  event.target.value = ''
-                                  if (file) void handleImageFile(file)
-                                }}
-                              />
-                            </label>
+                            </button>
+                            <input
+                              ref={imageFileInputRef}
+                              type="file"
+                              accept="image/jpeg,image/png,image/webp,image/*"
+                              hidden
+                              tabIndex={-1}
+                              disabled={sourceBusy}
+                              onChange={(event) => {
+                                const file = event.target.files?.[0]
+                                event.target.value = ''
+                                if (file) void handleImageFile(file)
+                              }}
+                            />
                             <button
                               className="secondary"
                               onClick={() => void useDemoPhoto()}
@@ -1509,15 +1888,19 @@ function App() {
                           <div className="crop-preview-wrap">
                             <canvas
                               ref={cropCanvasRef}
-                              width={300}
-                              height={400}
-                              className="crop-preview"
+                              width={cardLandscape ? 400 : 300}
+                              height={cardLandscape ? 300 : 400}
+                              className={`crop-preview ${cardLandscape ? 'landscape' : ''}`}
                               aria-label="Cropped photo preview"
                             />
-                            <span className="crop-caption">3:4 photo window</span>
+                            <span className="crop-caption">
+                              {cardLandscape
+                                ? '4:3 landscape photo window'
+                                : '3:4 portrait photo window'}
+                            </span>
                           </div>
                           <div className="crop-controls">
-                            <div className="quality-row">
+                            <div className="quality-row" role="status" aria-live="polite" aria-atomic="true">
                               <span className={`quality quality-${cropResult.quality.level}`}>
                                 {cropResult.quality.level === 'good'
                                   ? 'Good detail'
@@ -1602,9 +1985,11 @@ function App() {
                                 <span className="muted small">Unsaved crop changes</span>
                               )}
                             </div>
+                            {stepError('crop')}
                             <p className="note">
-                              The tracking target is the 3:4 photo window only. Keep the QR outside
-                              it.
+                              The tracking target is the{' '}
+                              {cardLandscape ? '4:3 landscape' : '3:4 portrait'} photo window only.
+                              Keep the QR outside it.
                             </p>
                           </div>
                         </div>
@@ -1613,19 +1998,34 @@ function App() {
                   )}
                 </section>
 
-                <section className="panel">
+                <section
+                  className="panel"
+                  role="tabpanel"
+                  id="step-panel-layout"
+                  aria-labelledby="step-tab-layout"
+                  hidden={activeStep !== 'layout'}
+                >
                   <div className="panel-head">
-                    <span className="step">3</span>
-                    <div>
-                      <h2>Card layout</h2>
-                      <p className="muted small">
-                        Choose one piece with two panels, or a front and back. Portrait only.
-                      </p>
-                    </div>
+                    <h2>Card layout</h2>
+                    <p className="muted small">
+                      Choose one piece with two panels, or a front and back. Portrait or landscape.
+                    </p>
                   </div>
 
                   <div className="layout-grid">
                     <div className="layout-controls">
+                      <span
+                        className={`save-state ${patchState.layout === 'saved' ? 'saved' : ''}`}
+                        role="status"
+                        aria-live="polite"
+                      >
+                        {patchState.layout === 'saving'
+                          ? 'Saving…'
+                          : patchState.layout === 'saved'
+                            ? 'Saved'
+                            : ''}
+                      </span>
+                      {stepError('layout')}
                       <span className="label">Layout</span>
                       <div className="segmented">
                         {(
@@ -1637,6 +2037,7 @@ function App() {
                           <button
                             key={value}
                             className={experience.layout.mode === value ? 'active' : ''}
+                            aria-pressed={experience.layout.mode === value}
                             onClick={() => void patchExperience({ mode: value })}
                           >
                             {label}
@@ -1650,15 +2051,22 @@ function App() {
                       <select
                         id="card-size"
                         value={experience.layout.cardSize}
-                        onChange={(event) =>
-                          void patchExperience({ cardSize: event.target.value as CardSizeId })
-                        }
+                        onChange={(event) => void changeCardSize(event.target.value as CardSizeId)}
                       >
-                        {CARD_SIZES.map((size) => (
-                          <option key={size.id} value={size.id}>
-                            {size.label}
-                          </option>
-                        ))}
+                        <optgroup label="Portrait">
+                          {PORTRAIT_CARD_SIZES.map((size) => (
+                            <option key={size.id} value={size.id}>
+                              {size.label}
+                            </option>
+                          ))}
+                        </optgroup>
+                        <optgroup label="Landscape">
+                          {LANDSCAPE_CARD_SIZES.map((size) => (
+                            <option key={size.id} value={size.id}>
+                              {size.label}
+                            </option>
+                          ))}
+                        </optgroup>
                       </select>
 
                       <span className="label">Paper and border colour</span>
@@ -1670,6 +2078,7 @@ function App() {
                             style={{ background: theme.paper, color: theme.ink }}
                             onClick={() => void patchExperience({ theme: theme.id as ThemeId })}
                             aria-label={theme.label}
+                            aria-pressed={experience.layout.theme === theme.id}
                             title={theme.label}
                           >
                             {theme.label}
@@ -1702,6 +2111,7 @@ function App() {
                           <button
                             key={value}
                             className={experience.layout.fitMode === value ? 'active' : ''}
+                            aria-pressed={experience.layout.fitMode === value}
                             onClick={() => void patchExperience({ fitMode: value })}
                           >
                             {label}
@@ -1709,12 +2119,27 @@ function App() {
                         ))}
                       </div>
                       <p className="note">
-                        Fill crops the video to the 3:4 window. Fit shows the whole video with
-                        black bars.
+                        Fill crops the video to the {cardLandscape ? '4:3 landscape' : '3:4 portrait'}{' '}
+                        window. Fit shows the whole video with black bars.
                       </p>
                     </div>
 
-                    <div className="preview-area">
+                    <div className={`preview-area ${cropOutOfDate ? 'stale' : ''}`}>
+                      {(previewUrls.single || previewUrls.front || previewUrls.back) &&
+                        (cropOutOfDate || isDraftQr) && (
+                          <div className="preview-flags">
+                            {cropOutOfDate && (
+                              <p className="preview-flag preview-flag-warn" role="status">
+                                Crop changed. Save the photo window in step 2 to update this preview.
+                              </p>
+                            )}
+                            {isDraftQr && (
+                              <p className="preview-flag preview-flag-draft" role="status">
+                                Draft QR. This card is not published, so the QR is not live yet.
+                              </p>
+                            )}
+                          </div>
+                        )}
                       {previewBusy && <p className="muted small">Updating preview…</p>}
                       {!previewBusy && !previewUrls.single && !previewUrls.front && (
                         <div className="preview-empty">
@@ -1724,14 +2149,16 @@ function App() {
                       {previewUrls.single && (
                         <figure className="preview-card">
                           <img src={previewUrls.single} alt="Card preview" />
-                          <figcaption>Together · one piece</figcaption>
+                          <figcaption>
+                            {isDraftQr ? 'Together · one piece · Draft QR' : 'Together · one piece'}
+                          </figcaption>
                         </figure>
                       )}
                       {previewUrls.front && previewUrls.back && (
                         <div className="preview-pair">
                           <figure className="preview-card">
                             <img src={previewUrls.front} alt="Front preview" />
-                            <figcaption>Front · QR</figcaption>
+                            <figcaption>{isDraftQr ? 'Front · Draft QR' : 'Front · QR'}</figcaption>
                           </figure>
                           <figure className="preview-card">
                             <img src={previewUrls.back} alt="Back preview" />
@@ -1743,16 +2170,121 @@ function App() {
                   </div>
                 </section>
 
-                <section className="panel">
+                <section
+                  className="panel"
+                  role="tabpanel"
+                  id="step-panel-publish"
+                  aria-labelledby="step-tab-publish"
+                  hidden={activeStep !== 'publish'}
+                >
                   <div className="panel-head">
-                    <span className="step">4</span>
-                    <div>
-                      <h2>Downloads</h2>
-                      <p className="muted small">
-                        Print files are made in your browser. The separate QR and still also work in
-                        your own design.
-                      </p>
+                    <h2>Publish and play</h2>
+                    <p className="muted small">
+                      Publish first, then download the print files in the next step. The public
+                      page is hidden from search engines and uses an unguessable link.
+                    </p>
+                  </div>
+
+                  <ul className="checklist">
+                    <li className={videoReady ? 'done' : ''}>
+                      <span aria-hidden="true">{videoReady ? '✓' : '·'}</span>
+                      Video ready
+                    </li>
+                    <li className={experience.source.hasSource ? 'done' : ''}>
+                      <span aria-hidden="true">{experience.source.hasSource ? '✓' : '·'}</span>
+                      Photo or frame chosen
+                    </li>
+                    <li className={experience.target.hasTarget ? 'done' : ''}>
+                      <span aria-hidden="true">{experience.target.hasTarget ? '✓' : '·'}</span>
+                      Photo window saved
+                    </li>
+                    <li className={quality && quality.level !== 'flat' ? 'done' : ''}>
+                      <span aria-hidden="true">{quality && quality.level !== 'flat' ? '✓' : '·'}</span>
+                      Photo has enough detail
+                    </li>
+                  </ul>
+
+                  {quality?.level === 'weak' && (
+                    <p className="warning">
+                      This photo has weak detail. It can be published, but tracking may be less
+                      reliable. A different frame or image is safer.
+                    </p>
+                  )}
+
+                  {stepError('publish')}
+
+                  <div className="button-row">
+                    <button
+                      className="primary"
+                      onClick={() => void publish()}
+                      disabled={!canPublish || publishBusy}
+                    >
+                      {publishBusy
+                        ? 'Publishing…'
+                        : experience.status === 'published'
+                          ? 'Publish changes'
+                          : isDisabled
+                            ? 'Publish again'
+                            : 'Publish'}
+                    </button>
+                    {experience.status === 'published' && (
+                      <button
+                        className="secondary"
+                        onClick={() => void disable()}
+                        disabled={publishBusy}
+                      >
+                        Disable
+                      </button>
+                    )}
+                  </div>
+
+                  {experience.publicUrl && (
+                    <div className="public-link">
+                      <span className="label">Public link</span>
+                      <div className="link-row">
+                        <a href={experience.publicUrl} target="_blank" rel="noreferrer">
+                          {experience.publicUrl}
+                        </a>
+                        <button className="secondary" onClick={() => void copyLink()}>
+                          {copied ? 'Copied' : 'Copy link'}
+                        </button>
+                        <a
+                          className="button secondary"
+                          href={experience.publicUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          Open
+                        </a>
+                      </div>
+                      {stepError('copy')}
                     </div>
+                  )}
+                  {isDisabled && (
+                    <p className="note">
+                      This project is disabled. Viewers see “unavailable” until you publish again.
+                    </p>
+                  )}
+                  <p className="note">
+                    The QR uses the final production URL, so the print files in step 5 use the
+                    published link. A preview link is for testing only. If the URL changes, printed
+                    QR codes stop working.
+                  </p>
+                </section>
+
+                <section
+                  className="panel"
+                  role="tabpanel"
+                  id="step-panel-downloads"
+                  aria-labelledby="step-tab-downloads"
+                  hidden={activeStep !== 'downloads'}
+                >
+                  <div className="panel-head">
+                    <h2>Downloads</h2>
+                    <p className="muted small">
+                      Print files are made in your browser. The separate QR and still also work in
+                      your own design.
+                    </p>
                   </div>
 
                   {!experience.target.hasTarget ? (
@@ -1762,16 +2294,17 @@ function App() {
                       {isDraftQr && !isDisabled && (
                         <p className="warning">
                           {experience.slug
-                            ? 'This experience is not published. Viewers see “unavailable” until you publish again.'
-                            : 'This QR points to a draft placeholder. Publish to get the final link, then download the print files again.'}
+                            ? 'This project is not published. Viewers see “unavailable” until you publish again in step 4.'
+                            : 'This project is not published yet, so the QR in these files points to a draft placeholder. Publish in step 4 first, then download the print files.'}
                         </p>
                       )}
                       {isDisabled && (
                         <p className="warning">
-                          This experience is disabled. Viewers see “unavailable” until you publish
-                          again.
+                          This project is disabled. Viewers see “unavailable” until you publish again
+                          in step 4.
                         </p>
                       )}
+                      {stepError('downloads')}
                       <div className="download-grid">
                         <button
                           className="primary"
@@ -1792,7 +2325,11 @@ function App() {
                           onClick={downloadStill}
                           disabled={Boolean(downloadBusy)}
                         >
-                          {downloadBusy === 'still' ? 'Making PNG…' : 'Still PNG (3:4)'}
+                          {downloadBusy === 'still'
+                            ? 'Making PNG…'
+                            : cardLandscape
+                              ? 'Still PNG (4:3)'
+                              : 'Still PNG (3:4)'}
                         </button>
                         <button
                           className="secondary"
@@ -1858,112 +2395,21 @@ function App() {
                   )}
                 </section>
 
-                <section className="panel">
+                <section
+                  className="panel test-panel"
+                  role="tabpanel"
+                  id="step-panel-test"
+                  aria-labelledby="step-tab-test"
+                  hidden={activeStep !== 'test'}
+                >
                   <div className="panel-head">
-                    <span className="step">5</span>
-                    <div>
-                      <h2>Publish and play</h2>
-                      <p className="muted small">
-                        The public page is hidden from search engines and uses an unguessable link.
-                      </p>
-                    </div>
-                  </div>
-
-                  <ul className="checklist">
-                    <li className={videoReady ? 'done' : ''}>
-                      <span aria-hidden="true">{videoReady ? '✓' : '·'}</span>
-                      Video ready
-                    </li>
-                    <li className={experience.source.hasSource ? 'done' : ''}>
-                      <span aria-hidden="true">{experience.source.hasSource ? '✓' : '·'}</span>
-                      Photo or frame chosen
-                    </li>
-                    <li className={experience.target.hasTarget ? 'done' : ''}>
-                      <span aria-hidden="true">{experience.target.hasTarget ? '✓' : '·'}</span>
-                      Photo window saved
-                    </li>
-                    <li className={quality && quality.level !== 'flat' ? 'done' : ''}>
-                      <span aria-hidden="true">{quality && quality.level !== 'flat' ? '✓' : '·'}</span>
-                      Photo has enough detail
-                    </li>
-                  </ul>
-
-                  {quality?.level === 'weak' && (
-                    <p className="warning">
-                      This photo has weak detail. It can be published, but tracking may be less
-                      reliable. A different frame or image is safer.
+                    <h2>Test on your phone</h2>
+                    <p className="muted small">
+                      Open the demo card PDF on a computer screen, or print it at 100%. Open the
+                      demo page on a real phone and point the camera at the photo.
                     </p>
-                  )}
-
-                  <div className="button-row">
-                    <button
-                      className="primary"
-                      onClick={() => void publish()}
-                      disabled={!canPublish || publishBusy}
-                    >
-                      {publishBusy
-                        ? 'Publishing…'
-                        : experience.status === 'published'
-                          ? 'Publish changes'
-                          : isDisabled
-                            ? 'Publish again'
-                            : 'Publish'}
-                    </button>
-                    {experience.status === 'published' && (
-                      <button
-                        className="secondary"
-                        onClick={() => void disable()}
-                        disabled={publishBusy}
-                      >
-                        Disable
-                      </button>
-                    )}
                   </div>
-
-                  {experience.publicUrl && (
-                    <div className="public-link">
-                      <span className="label">Public link</span>
-                      <div className="link-row">
-                        <a href={experience.publicUrl} target="_blank" rel="noreferrer">
-                          {experience.publicUrl}
-                        </a>
-                        <button className="secondary" onClick={() => void copyLink()}>
-                          {copied ? 'Copied' : 'Copy link'}
-                        </button>
-                        <a
-                          className="button secondary"
-                          href={experience.publicUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                        >
-                          Open
-                        </a>
-                      </div>
-                    </div>
-                  )}
-                  {isDisabled && (
-                    <p className="note">
-                      This experience is disabled. Viewers see “unavailable” until you publish
-                      again.
-                    </p>
-                  )}
-                  <p className="note">
-                    The QR uses the final production URL. A preview link is for testing only. If the
-                    URL changes, printed QR codes stop working.
-                  </p>
-                </section>
-
-                <section className="panel test-panel">
-                  <div className="panel-head">
-                    <span className="step">AR</span>
-                    <div>
-                      <h2>Test on your phone</h2>
-                      <p className="muted small">
-                        Open the demo card PDF on a computer screen, or print it at 100%. Open
-                        the demo page on a real phone and point the camera at the photo.
-                      </p>
-                    </div>
-                  </div>
+                  {stepError('test')}
                   <div className="button-row">
                     <a className="button primary" href="/e/demo" target="_blank" rel="noreferrer">
                       Open demo AR page
@@ -1983,6 +2429,19 @@ function App() {
                     point at the card on screen or on paper.
                   </p>
                 </section>
+
+                <div className="wizard-nav">
+                  {previousStep ? (
+                    <button className="secondary" onClick={() => goToStep(previousStep.id)}>
+                      Back to {previousStep.label}
+                    </button>
+                  ) : null}
+                  {nextStep ? (
+                    <button className="primary" onClick={() => goToStep(nextStep.id)}>
+                      Next: {nextStep.label}
+                    </button>
+                  ) : null}
+                </div>
               </>
             )}
           </div>

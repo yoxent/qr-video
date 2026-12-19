@@ -4,7 +4,7 @@ import { Miniflare } from 'miniflare'
 import { readFileSync } from 'node:fs'
 import { PNG } from 'pngjs'
 import { DEMO_EXPERIENCE, DEMO_TARGET, DEMO_VIDEO } from '../src/shared/demo'
-import { CARD_SIZES, getCardLayout } from '../src/shared/layout'
+import { CARD_SIZES, getCardLayout, getPhotoAspect } from '../src/shared/layout'
 import { makeQrMatrix, rasterizeQr } from '../src/shared/qr'
 import { analyzeLuminance } from '../src/shared/trackability'
 import type { Experience, PublicExperience, TargetQuality } from '../src/shared/types'
@@ -144,7 +144,7 @@ test('unauthenticated data routes refuse access and public assets remain public'
 
 test('create, edit and delete are isolated by the authenticated owner', async () => {
   const created = await createExperience('alice')
-  expect(created.title).toBe('Untitled experience')
+  expect(created.title).toBe('Untitled project')
   expect(created.status).toBe('draft')
 
   const updated = await call(`/api/experiences/${created.id}`, 'alice', 'PATCH', {
@@ -823,14 +823,16 @@ test('trackability blocks flat images, warns on weak ones and passes detailed on
   expect(result.score).toBeGreaterThan(60)
 })
 
-test('every card layout keeps the photo window at 3:4 inside the card margins', () => {
+test('every card layout keeps the photo window at the card aspect inside the card margins', () => {
   for (const size of CARD_SIZES) {
+    const aspect = getPhotoAspect(size.id)
+    expect(aspect).toBe(size.width > size.height ? 4 / 3 : 3 / 4)
     for (const mode of ['together', 'front_back'] as const) {
       for (const caption of [false, true]) {
         const layout = getCardLayout(mode, size.id, caption)
         const photo = mode === 'together' ? layout.single?.photo : layout.back?.photo
         expect(photo).toBeDefined()
-        expect(photo!.w / photo!.h).toBeCloseTo(0.75, 5)
+        expect(photo!.w / photo!.h).toBeCloseTo(aspect, 5)
         expect(photo!.x).toBeGreaterThanOrEqual(0.25 - 1e-6)
         expect(photo!.y).toBeGreaterThanOrEqual(0.25 - 1e-6)
         expect(photo!.x + photo!.w).toBeLessThanOrEqual(size.width - 0.25 + 1e-6)
@@ -838,6 +840,77 @@ test('every card layout keeps the photo window at 3:4 inside the card margins', 
       }
     }
   }
+})
+
+test('landscape cards use a 4:3 target and a card orientation change clears the target', async () => {
+  const created = await createExperience('alice')
+  const id = created.id
+  expect(
+    (
+      await call(`/api/experiences/${id}/source`, 'alice', 'POST', {
+        kind: 'image',
+        dataUrl: jpegDataUrl,
+      })
+    ).status,
+  ).toBe(200)
+  expect(
+    (await call(`/api/experiences/${id}`, 'alice', 'PATCH', { cardSize: '6x4' })).status,
+  ).toBe(200)
+
+  const portraitCrop = {
+    left: 0,
+    top: 0,
+    width: 300,
+    height: 400,
+    originalWidth: 300,
+    originalHeight: 400,
+  }
+  expect(
+    (
+      await call(`/api/experiences/${id}/target`, 'alice', 'PUT', {
+        crop: portraitCrop,
+        quality: goodQuality,
+        luminanceDataUrl: jpegDataUrl,
+      })
+    ).status,
+  ).toBe(400)
+
+  const landscapeCrop = {
+    left: 0,
+    top: 0,
+    width: 400,
+    height: 300,
+    originalWidth: 400,
+    originalHeight: 300,
+  }
+  const saved = await call(`/api/experiences/${id}/target`, 'alice', 'PUT', {
+    crop: landscapeCrop,
+    quality: goodQuality,
+    luminanceDataUrl: jpegDataUrl,
+  })
+  expect(saved.status).toBe(200)
+  expect(((await saved.json()) as { experience: Experience }).experience.target.hasTarget).toBe(
+    true,
+  )
+
+  // A size change in the same orientation keeps the target.
+  const sameOrientation = await call(`/api/experiences/${id}`, 'alice', 'PATCH', {
+    cardSize: '7x5',
+  })
+  expect(
+    ((await sameOrientation.json()) as { experience: Experience }).experience.target.hasTarget,
+  ).toBe(true)
+
+  // A size change to the other orientation clears the target.
+  const switched = await call(`/api/experiences/${id}`, 'alice', 'PATCH', {
+    cardSize: '4x6',
+  })
+  expect(switched.status).toBe(200)
+  const switchedBody = (await switched.json()) as { experience: Experience }
+  expect(switchedBody.experience.target.hasTarget).toBe(false)
+  expect(switchedBody.experience.target.meta).toBeNull()
+
+  expect((await call(`/api/experiences/${id}`, 'alice', 'DELETE')).status).toBe(200)
 })
 
 test('demo target JSON and generated target JSON have the same shape', () => {

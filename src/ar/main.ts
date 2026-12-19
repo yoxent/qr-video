@@ -40,17 +40,15 @@ root.innerHTML = `
         <p id="ar-start-caption"></p>
         <div class="ar-start-actions">
           <button class="ar-primary" id="ar-start-button" type="button" disabled>Start camera</button>
-          <button class="ar-secondary" id="ar-watch-button" type="button">Watch video</button>
+          <button class="ar-secondary" id="ar-watch-button" type="button" disabled>Loading video…</button>
         </div>
-        <p class="ar-fine" id="ar-start-note">Allow camera access when your browser asks.</p>
+        <p class="ar-fine" id="ar-start-note" role="status" aria-live="polite">Loading the experience…</p>
       </div>
     </div>
 
-    <div class="ar-overlay ar-overlay-soft" id="ar-lost" hidden>
-      <div class="ar-card ar-card-small">
-        <h2>Point at the photo again</h2>
-        <p>The video will continue when the photo is back in view.</p>
-      </div>
+    <div class="ar-lost-banner" id="ar-lost" hidden>
+      <h2>Point at the photo again</h2>
+      <p>The video will continue when the photo is back in view.</p>
     </div>
 
     <div class="ar-overlay ar-overlay-soft" id="ar-play" hidden>
@@ -103,6 +101,7 @@ const topbar = $<HTMLDivElement>('ar-topbar')
 const titleEl = $<HTMLDivElement>('ar-title')
 const statusEl = $<HTMLDivElement>('ar-status')
 const scanHint = $<HTMLDivElement>('ar-scan-hint')
+const scanFrame = root.querySelector<HTMLDivElement>('.ar-scan-frame')
 const controls = $<HTMLDivElement>('ar-controls')
 const soundButton = $<HTMLButtonElement>('ar-sound')
 const fallbackButton = $<HTMLButtonElement>('ar-fallback')
@@ -141,6 +140,11 @@ function setStatus(text: string) {
   statusEl.textContent = text
 }
 
+function targetAspectOf(experience: PublicExperience): number {
+  const { width, height } = experience.target.properties
+  return width > 0 && height > 0 ? width / height : 0.75
+}
+
 function show(el: HTMLElement, visible: boolean) {
   el.hidden = !visible
 }
@@ -155,6 +159,8 @@ function showError(title: string, message: string) {
   engineErrorShown = true
   errorTitle.textContent = title
   errorMessage.textContent = message
+  // The fallback plays the same video file, so hide it when the video is not ready.
+  errorWatch.hidden = !video
   show(errorOverlay, true)
   show(lostOverlay, false)
   show(playOverlay, false)
@@ -164,8 +170,8 @@ function showError(title: string, message: string) {
 }
 
 function openFallback() {
-  if (!config) return
-  if (video) video.pause()
+  if (!config || !video) return
+  video.pause()
   try {
     window.XR8?.stop?.()
   } catch {
@@ -308,7 +314,7 @@ function buildSceneModule(XR8: any) {
       anchor.visible = false
       scene.add(anchor)
 
-      const targetAspect = 0.75
+      const targetAspect = targetAspectOf(config)
       const vw = video.videoWidth || config.videoWidth || 720
       const vh = video.videoHeight || config.videoHeight || 960
       const videoAspect = vw / vh
@@ -543,6 +549,7 @@ async function boot() {
       return
     }
     config = body.experience
+    if (scanFrame) scanFrame.style.aspectRatio = String(targetAspectOf(config))
   } catch {
     showUnavailable()
     return
@@ -555,14 +562,18 @@ async function boot() {
   startTitle.textContent = config.title
   startCaption.textContent = config.caption || 'Point your camera at the printed photo.'
   titleEl.textContent = config.title
+  startNote.textContent = 'Loading the video…'
 
   try {
     video = await loadVideo(config.mp4Url)
     wireVideo()
     startButton.disabled = false
+    watchButton.disabled = false
+    watchButton.textContent = 'Watch video'
     startNote.textContent = 'Allow camera access when your browser asks.'
   } catch {
     startButton.disabled = true
+    watchButton.disabled = true
     startNote.textContent = 'The video could not load. Check your connection and reload.'
     showError(
       'Video could not load',

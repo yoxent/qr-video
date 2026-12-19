@@ -137,8 +137,9 @@ export function makeLuminance(
   source: CanvasImageSource,
   crop: CropRect,
 ): { dataUrl: string; quality: TargetQuality } {
-  const width = 480
-  const height = 640
+  const landscape = crop.width > crop.height
+  const width = landscape ? 640 : 480
+  const height = landscape ? 480 : 640
   const canvas = document.createElement('canvas')
   canvas.width = width
   canvas.height = height

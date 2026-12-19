@@ -11,7 +11,13 @@ export const CARD_SIZES: CardSize[] = [
   { id: '4x6', label: '4 × 6 in', width: 4, height: 6 },
   { id: '5x7', label: '5 × 7 in', width: 5, height: 7 },
   { id: 'a6', label: 'A6 (105 × 148 mm)', width: 105 / 25.4, height: 148 / 25.4 },
+  { id: '6x4', label: '6 × 4 in', width: 6, height: 4 },
+  { id: '7x5', label: '7 × 5 in', width: 7, height: 5 },
+  { id: 'a6l', label: 'A6 landscape (148 × 105 mm)', width: 148 / 25.4, height: 105 / 25.4 },
 ]
+
+export const PORTRAIT_CARD_SIZES = CARD_SIZES.filter((size) => size.height > size.width)
+export const LANDSCAPE_CARD_SIZES = CARD_SIZES.filter((size) => size.width > size.height)
 
 export type Theme = {
   id: ThemeId
@@ -37,6 +43,20 @@ export function getTheme(id: ThemeId): Theme {
   return THEMES.find((theme) => theme.id === id) ?? THEMES[0]!
 }
 
+const PORTRAIT_PHOTO_ASPECT = 3 / 4
+const LANDSCAPE_PHOTO_ASPECT = 4 / 3
+
+/** True when the card is wider than it is tall. */
+export function isLandscapeCard(id: CardSizeId): boolean {
+  const { width, height } = getCardSize(id)
+  return width > height
+}
+
+/** The photo window aspect (width / height) for a card size: 3:4 or 4:3. */
+export function getPhotoAspect(id: CardSizeId): number {
+  return isLandscapeCard(id) ? LANDSCAPE_PHOTO_ASPECT : PORTRAIT_PHOTO_ASPECT
+}
+
 export type Rect = { x: number; y: number; w: number; h: number }
 
 export type SideLayout = {
@@ -54,56 +74,30 @@ export type CardLayout = {
 
 const MARGIN = 0.25
 const GAP = 0.15
-const PHOTO_ASPECT = 3 / 4
 
-/** Largest 3:4 rectangle that fits inside maxW by maxH. */
-function photoSize(maxW: number, maxH: number): { w: number; h: number } {
+/** Largest rectangle of the given aspect that fits inside maxW by maxH. */
+function photoSize(
+  maxW: number,
+  maxH: number,
+  aspect: number,
+): { w: number; h: number } {
   let w = maxW
-  let h = w / PHOTO_ASPECT
+  let h = w / aspect
   if (h > maxH) {
     h = maxH
-    w = h * PHOTO_ASPECT
+    w = h * aspect
   }
   return { w, h }
 }
 
-export function getCardLayout(
-  mode: LayoutMode,
-  cardSizeId: CardSizeId,
+/** Front: QR and words. Back: photo and optional caption. */
+function frontBackLayout(
+  W: number,
+  H: number,
+  qrSize: number,
+  aspect: number,
   hasCaption: boolean,
 ): CardLayout {
-  const { width: W, height: H } = getCardSize(cardSizeId)
-
-  if (mode === 'together') {
-    const stripH = H > 6.1 ? 1.35 : 1.25
-    const size = photoSize(W - 2 * MARGIN, H - 2 * MARGIN - stripH - GAP)
-    const photo: Rect = {
-      x: (W - size.w) / 2,
-      y: MARGIN,
-      w: size.w,
-      h: size.h,
-    }
-    const stripY = H - MARGIN - stripH
-    const qrSize = H > 6.1 ? 1.1 : 1.0
-    const qr: Rect = {
-      x: MARGIN + 0.05,
-      y: stripY + (stripH - qrSize) / 2,
-      w: qrSize,
-      h: qrSize,
-    }
-    const textX = qr.x + qrSize + 0.18
-    const textW = W - MARGIN - textX
-    const caption: Rect | undefined = hasCaption
-      ? { x: textX, y: stripY + 0.08, w: textW, h: 0.42 }
-      : undefined
-    const instruction: Rect = hasCaption
-      ? { x: textX, y: stripY + stripH - 0.32, w: textW, h: 0.22 }
-      : { x: textX, y: stripY + (stripH - 0.22) / 2, w: textW, h: 0.22 }
-    return { single: { photo, qr, caption, instruction } }
-  }
-
-  // Front: QR and words. Back: photo and optional caption.
-  const qrSize = H > 6.1 ? 1.8 : 1.6
   const captionH = hasCaption ? 0.5 : 0
   const blockH = captionH + (hasCaption ? 0.15 : 0) + qrSize + 0.2 + 0.25
   const startY = (H - blockH) / 2
@@ -122,7 +116,7 @@ export function getCardLayout(
   }
 
   const captionSpace = hasCaption ? 0.52 : 0
-  const size = photoSize(W - 2 * MARGIN, H - 2 * MARGIN - captionSpace)
+  const size = photoSize(W - 2 * MARGIN, H - 2 * MARGIN - captionSpace, aspect)
   const blockTop = (H - size.h - captionSpace) / 2
   const photo: Rect = {
     x: (W - size.w) / 2,
@@ -137,6 +131,97 @@ export function getCardLayout(
       : undefined,
   }
   return { front, back }
+}
+
+function portraitTogether(W: number, H: number, hasCaption: boolean): CardLayout {
+  const stripH = H > 6.1 ? 1.35 : 1.25
+  const size = photoSize(W - 2 * MARGIN, H - 2 * MARGIN - stripH - GAP, PORTRAIT_PHOTO_ASPECT)
+  const photo: Rect = {
+    x: (W - size.w) / 2,
+    y: MARGIN,
+    w: size.w,
+    h: size.h,
+  }
+  const stripY = H - MARGIN - stripH
+  const qrSize = H > 6.1 ? 1.1 : 1.0
+  const qr: Rect = {
+    x: MARGIN + 0.05,
+    y: stripY + (stripH - qrSize) / 2,
+    w: qrSize,
+    h: qrSize,
+  }
+  const textX = qr.x + qrSize + 0.18
+  const textW = W - MARGIN - textX
+  const caption: Rect | undefined = hasCaption
+    ? { x: textX, y: stripY + 0.08, w: textW, h: 0.42 }
+    : undefined
+  const instruction: Rect = hasCaption
+    ? { x: textX, y: stripY + stripH - 0.32, w: textW, h: 0.22 }
+    : { x: textX, y: stripY + (stripH - 0.22) / 2, w: textW, h: 0.22 }
+  return { single: { photo, qr, caption, instruction } }
+}
+
+function landscapeTogether(W: number, H: number, hasCaption: boolean): CardLayout {
+  // Photo on the left, QR and words in a column on the right.
+  const columnW = W > 6.2 ? 1.5 : 1.35
+  const size = photoSize(
+    W - 2 * MARGIN - columnW - GAP,
+    H - 2 * MARGIN,
+    LANDSCAPE_PHOTO_ASPECT,
+  )
+  const photo: Rect = {
+    x: MARGIN,
+    y: (H - size.h) / 2,
+    w: size.w,
+    h: size.h,
+  }
+  const colX = W - MARGIN - columnW
+  const qrSize = W > 6.2 ? 1.15 : 1.0
+  const qr: Rect = {
+    x: colX + (columnW - qrSize) / 2,
+    y: MARGIN,
+    w: qrSize,
+    h: qrSize,
+  }
+  const instructionY = H - MARGIN - 0.4
+  const captionY = qr.y + qrSize + 0.18
+  const caption: Rect | undefined = hasCaption
+    ? {
+        x: colX,
+        y: captionY,
+        w: columnW,
+        h: Math.min(0.9, Math.max(0.3, instructionY - 0.1 - captionY)),
+      }
+    : undefined
+  const instruction: Rect = hasCaption
+    ? { x: colX, y: instructionY, w: columnW, h: 0.4 }
+    : {
+        x: colX,
+        y: qr.y + qrSize + (H - MARGIN - (qr.y + qrSize) - 0.4) / 2,
+        w: columnW,
+        h: 0.4,
+      }
+  return { single: { photo, qr, caption, instruction } }
+}
+
+export function getCardLayout(
+  mode: LayoutMode,
+  cardSizeId: CardSizeId,
+  hasCaption: boolean,
+): CardLayout {
+  const { width: W, height: H, id } = getCardSize(cardSizeId)
+  const landscape = isLandscapeCard(id)
+  if (mode === 'together') {
+    return landscape ? landscapeTogether(W, H, hasCaption) : portraitTogether(W, H, hasCaption)
+  }
+  const qrSize = (landscape ? W > 6.2 : H > 6.1) ? 1.8 : 1.6
+  return frontBackLayout(
+    W,
+    H,
+    qrSize,
+    landscape ? LANDSCAPE_PHOTO_ASPECT : PORTRAIT_PHOTO_ASPECT,
+    hasCaption,
+  )
 }
 
 export const INSTRUCTION_TEXT = 'Scan · Point at the photo'

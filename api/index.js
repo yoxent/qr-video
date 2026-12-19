@@ -4,7 +4,8 @@ import { bodyLimit } from "hono/body-limit";
 
 // src/shared/crop.ts
 var TARGET_ASPECT = 3 / 4;
-function isCropRect(value) {
+var LANDSCAPE_TARGET_ASPECT = 4 / 3;
+function isCropRect(value, aspect = TARGET_ASPECT) {
   if (!value || typeof value !== "object" || Array.isArray(value))
     return false;
   const c = value;
@@ -24,7 +25,7 @@ function isCropRect(value) {
   if (left + width > ow + 1 || top + height > oh + 1)
     return false;
   const ratio = width / height;
-  return Math.abs(ratio - TARGET_ASPECT) < 0.02;
+  return Math.abs(ratio - aspect) < Math.max(0.02, 0.02 * aspect);
 }
 
 // src/shared/demo.ts
@@ -70,6 +71,30 @@ var DEMO_EXPERIENCE = {
   theme: "cream",
   target: DEMO_TARGET
 };
+
+// src/shared/layout.ts
+var CARD_SIZES = [
+  { id: "4x6", label: "4 × 6 in", width: 4, height: 6 },
+  { id: "5x7", label: "5 × 7 in", width: 5, height: 7 },
+  { id: "a6", label: "A6 (105 × 148 mm)", width: 105 / 25.4, height: 148 / 25.4 },
+  { id: "6x4", label: "6 × 4 in", width: 6, height: 4 },
+  { id: "7x5", label: "7 × 5 in", width: 7, height: 5 },
+  { id: "a6l", label: "A6 landscape (148 × 105 mm)", width: 148 / 25.4, height: 105 / 25.4 }
+];
+var PORTRAIT_CARD_SIZES = CARD_SIZES.filter((size) => size.height > size.width);
+var LANDSCAPE_CARD_SIZES = CARD_SIZES.filter((size) => size.width > size.height);
+function getCardSize(id) {
+  return CARD_SIZES.find((size) => size.id === id) ?? CARD_SIZES[0];
+}
+var PORTRAIT_PHOTO_ASPECT = 3 / 4;
+var LANDSCAPE_PHOTO_ASPECT = 4 / 3;
+function isLandscapeCard(id) {
+  const { width, height } = getCardSize(id);
+  return width > height;
+}
+function getPhotoAspect(id) {
+  return isLandscapeCard(id) ? LANDSCAPE_PHOTO_ASPECT : PORTRAIT_PHOTO_ASPECT;
+}
 
 // src/worker/auth.ts
 var LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
@@ -716,7 +741,7 @@ function createApp(authenticate = currentUser) {
     if (body.title !== undefined && (typeof body.title !== "string" || body.title.trim().length > 80)) {
       return c.json({ error: "Title must be 80 characters or fewer." }, 400);
     }
-    const title = typeof body.title === "string" && body.title.trim() ? body.title.trim() : "Untitled experience";
+    const title = typeof body.title === "string" && body.title.trim() ? body.title.trim() : "Untitled project";
     const id = crypto.randomUUID();
     const now = Date.now();
     await c.get("db").run(`INSERT INTO experiences (id, owner_sub, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`, [id, c.get("user").id, title, now, now]);
@@ -725,9 +750,12 @@ function createApp(authenticate = currentUser) {
   });
   app.get("/api/experiences/:id", async (c) => {
     const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
-    return row ? c.json({ experience: experienceFor(c, row) }) : c.json({ error: "Experience not found." }, 404);
+    return row ? c.json({ experience: experienceFor(c, row) }) : c.json({ error: "Project not found." }, 404);
   });
   app.patch("/api/experiences/:id", async (c) => {
+    const existing = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
+    if (!existing)
+      return c.json({ error: "Project not found." }, 404);
     const body = await c.req.json().catch(() => null);
     if (!isRecord(body))
       return c.json({ error: "Invalid request." }, 400);
@@ -752,7 +780,7 @@ function createApp(authenticate = currentUser) {
       values.push(body.mode);
     }
     if ("cardSize" in body) {
-      if (!["4x6", "5x7", "a6"].includes(body.cardSize)) {
+      if (!CARD_SIZES.some((size) => size.id === body.cardSize)) {
         return c.json({ error: "Invalid card size." }, 400);
       }
       sets.push("card_size = ?");
@@ -781,10 +809,17 @@ function createApp(authenticate = currentUser) {
     }
     if (!sets.length)
       return c.json({ error: "Nothing to update." }, 400);
+    const clearsTarget = "cardSize" in body && isLandscapeCard(existing.card_size) !== isLandscapeCard(body.cardSize);
+    if (clearsTarget) {
+      sets.push("target_meta = NULL", "target_updated_at = NULL");
+      sets.push("status = CASE WHEN status = 'published' THEN 'draft' ELSE status END");
+    }
     sets.push("updated_at = ?");
     values.push(Date.now(), c.req.param("id"), c.get("user").id);
     const row = await c.get("db").first(`UPDATE experiences SET ${sets.join(", ")} WHERE id = ? AND owner_sub = ? RETURNING ${EXPERIENCE_COLUMNS}`, values);
-    return row ? c.json({ experience: experienceFor(c, row) }) : c.json({ error: "Experience not found." }, 404);
+    if (row && clearsTarget)
+      await c.get("files").delete(targetKey(row.id));
+    return row ? c.json({ experience: experienceFor(c, row) }) : c.json({ error: "Project not found." }, 404);
   });
   app.post("/api/experiences/:id/video-upload", async (c) => {
     if (!muxConfigured(c.env)) {
@@ -794,7 +829,7 @@ function createApp(authenticate = currentUser) {
     }
     const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
-      return c.json({ error: "Experience not found." }, 404);
+      return c.json({ error: "Project not found." }, 404);
     const body = await c.req.json().catch(() => ({}));
     const fileName = isRecord(body) && typeof body.fileName === "string" ? body.fileName.trim().slice(0, 200) : null;
     const origin = appOrigin(c.req.raw, c.env);
@@ -834,7 +869,7 @@ function createApp(authenticate = currentUser) {
   app.post("/api/experiences/:id/demo-video", async (c) => {
     const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
-      return c.json({ error: "Experience not found." }, 404);
+      return c.json({ error: "Project not found." }, 404);
     const now = Date.now();
     if (row.mux_asset_id)
       await deleteMuxAsset(c.env, row.mux_asset_id);
@@ -865,14 +900,14 @@ function createApp(authenticate = currentUser) {
   app.get("/api/experiences/:id/video-status", async (c) => {
     const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
-      return c.json({ error: "Experience not found." }, 404);
+      return c.json({ error: "Project not found." }, 404);
     const synced = row.video_provider === "mux" ? await syncExperienceVideo(c.env, c.get("db"), row.id) : row;
     return c.json({ experience: experienceFor(c, synced || row) });
   });
   app.post("/api/experiences/:id/source", async (c) => {
     const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
-      return c.json({ error: "Experience not found." }, 404);
+      return c.json({ error: "Project not found." }, 404);
     const body = await c.req.json().catch(() => null);
     if (!isRecord(body))
       return c.json({ error: "Invalid request." }, 400);
@@ -941,14 +976,15 @@ function createApp(authenticate = currentUser) {
   app.put("/api/experiences/:id/target", async (c) => {
     const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
-      return c.json({ error: "Experience not found." }, 404);
+      return c.json({ error: "Project not found." }, 404);
     if (!row.source_kind)
       return c.json({ error: "Add a photo or frame first." }, 400);
     const body = await c.req.json().catch(() => null);
     if (!isRecord(body))
       return c.json({ error: "Invalid request." }, 400);
-    if (!isCropRect(body.crop)) {
-      return c.json({ error: "The photo window must be a 3:4 crop inside the image." }, 400);
+    if (!isCropRect(body.crop, getPhotoAspect(row.card_size))) {
+      const shape = isLandscapeCard(row.card_size) ? "4:3 landscape" : "3:4 portrait";
+      return c.json({ error: `The photo window must be a ${shape} crop inside the image.` }, 400);
     }
     const quality = body.quality;
     if (!isRecord(quality) || !["good", "weak", "flat"].includes(quality.level) || typeof quality.score !== "number" || !Number.isFinite(quality.score) || quality.score < 0 || quality.score > 100 || !Array.isArray(quality.reasons) || quality.reasons.length > 5 || quality.reasons.some((reason) => typeof reason !== "string" || reason.length > 200)) {
@@ -982,7 +1018,7 @@ function createApp(authenticate = currentUser) {
   app.get("/api/experiences/:id/asset/:kind", async (c) => {
     const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
-      return c.json({ error: "Experience not found." }, 404);
+      return c.json({ error: "Project not found." }, 404);
     const kind = c.req.param("kind");
     if (kind !== "source" && kind !== "target")
       return c.json({ error: "Not found." }, 404);
@@ -999,7 +1035,7 @@ function createApp(authenticate = currentUser) {
   app.post("/api/experiences/:id/publish", async (c) => {
     const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
-      return c.json({ error: "Experience not found." }, 404);
+      return c.json({ error: "Project not found." }, 404);
     const meta = parseTargetMeta(row.target_meta);
     if (row.video_status !== "ready" || !row.mp4_url) {
       return c.json({ error: "Wait for the video to finish processing first." }, 400);
@@ -1012,6 +1048,9 @@ function createApp(authenticate = currentUser) {
     }
     if (meta.quality.level === "flat") {
       return c.json({ error: "This photo has too little detail to track." }, 400);
+    }
+    if (!isCropRect(meta.crop, getPhotoAspect(row.card_size))) {
+      return c.json({ error: "The photo window does not match the card orientation. Save the photo window again." }, 400);
     }
     const [sourcePresent, targetPresent] = await Promise.all([
       c.get("files").head(sourceKey(row.id)),
@@ -1033,9 +1072,9 @@ function createApp(authenticate = currentUser) {
   app.post("/api/experiences/:id/disable", async (c) => {
     const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
-      return c.json({ error: "Experience not found." }, 404);
+      return c.json({ error: "Project not found." }, 404);
     if (row.status !== "published") {
-      return c.json({ error: "Only a published experience can be disabled." }, 400);
+      return c.json({ error: "Only a published project can be disabled." }, 400);
     }
     await c.get("db").run("UPDATE experiences SET status = 'disabled', updated_at = ? WHERE id = ?", [
       Date.now(),
@@ -1047,7 +1086,7 @@ function createApp(authenticate = currentUser) {
   app.delete("/api/experiences/:id", async (c) => {
     const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
-      return c.json({ error: "Experience not found." }, 404);
+      return c.json({ error: "Project not found." }, 404);
     await Promise.all([
       c.get("files").delete(sourceKey(row.id)),
       c.get("files").delete(targetKey(row.id))
