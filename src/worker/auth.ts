@@ -1,4 +1,5 @@
 import type { SessionMode, SessionUser } from '../shared/types'
+import type { BillingEngine } from './billing'
 import type { Database } from './db'
 import type { FileStore } from './files'
 
@@ -39,6 +40,16 @@ export type Env = {
   MUX_TOKEN_ID?: string
   MUX_TOKEN_SECRET?: string
   MUX_WEBHOOK_SECRET?: string
+  DODO_API_KEY?: string
+  DODO_PRODUCT_ID?: string
+  DODO_PASS_1M_PRODUCT_ID?: string
+  DODO_PASS_3M_PRODUCT_ID?: string
+  DODO_PASS_12M_PRODUCT_ID?: string
+  DODO_WEBHOOK_SECRET?: string
+  DODO_API_BASE_URL?: string
+  PAYWALL_ENABLED?: string
+  /** Test seam. Production builds this engine from the Dodo Payments settings above. */
+  BILLING?: BillingEngine
 }
 
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]'])
@@ -108,15 +119,15 @@ export async function currentUser(
 }
 
 export function appOrigin(request: Request, env: Env): string | null {
-  return (
-    normalizeOrigin(env.APP_ORIGIN) ||
-    (isLocalPreview(request, env) ? new URL(request.url).origin : null)
-  )
+  // Local preview uses the loopback request origin, so a production APP_ORIGIN
+  // in .env.local cannot block local writes or point local links at the hosted site.
+  if (isLocalPreview(request, env)) return new URL(request.url).origin
+  return normalizeOrigin(env.APP_ORIGIN) ?? null
 }
 
-// Single source for every emitted public URL (QR payloads, share links, and
-// target image paths). Uses APP_ORIGIN when set, and the request origin only
-// for a loopback local preview or a setup-only deploy.
+// Base URL for emitted links and target image paths. Local preview uses the
+// request origin; all other targets use APP_ORIGIN, falling back to the request
+// origin when APP_ORIGIN is not configured.
 export function publicBaseUrl(request: Request, env: Env): string {
   return appOrigin(request, env) || new URL(request.url).origin
 }

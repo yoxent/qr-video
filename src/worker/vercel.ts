@@ -55,6 +55,14 @@ export function envFromValues(
     MUX_TOKEN_ID: values.MUX_TOKEN_ID,
     MUX_TOKEN_SECRET: values.MUX_TOKEN_SECRET,
     MUX_WEBHOOK_SECRET: values.MUX_WEBHOOK_SECRET,
+    DODO_API_KEY: values.DODO_API_KEY?.trim(),
+    DODO_PRODUCT_ID: values.DODO_PRODUCT_ID?.trim(),
+    DODO_PASS_1M_PRODUCT_ID: values.DODO_PASS_1M_PRODUCT_ID?.trim(),
+    DODO_PASS_3M_PRODUCT_ID: values.DODO_PASS_3M_PRODUCT_ID?.trim(),
+    DODO_PASS_12M_PRODUCT_ID: values.DODO_PASS_12M_PRODUCT_ID?.trim(),
+    DODO_WEBHOOK_SECRET: values.DODO_WEBHOOK_SECRET?.trim(),
+    DODO_API_BASE_URL: values.DODO_API_BASE_URL?.trim(),
+    PAYWALL_ENABLED: values.PAYWALL_ENABLED?.trim(),
   }
   const databaseUrl = values.DATABASE_URL?.trim()
   if (databaseUrl) {

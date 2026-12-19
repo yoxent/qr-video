@@ -90,6 +90,9 @@ test('built api/index.js answers /api/session, /api/auth/*, and an owner route t
     database: false,
     storage: false,
     mux: false,
+    billing: 'off',
+    paywall: false,
+    pass: { active: false, expiresAt: null },
     publicBaseUrl: ORIGIN,
     imageBaseUrl: 'https://image.mux.com',
   })
@@ -167,6 +170,9 @@ test('built client and server output contain Google sign-in UI and no Freebuff s
   expect(clientSource.toLowerCase()).not.toContain('freebuff')
   expect(clientSource).not.toContain('/auth/freebuff')
   expect(clientSource).toContain('/api/auth')
+  expect(clientSource).toContain('Publishing is locked.')
+  expect(apiBundle).toContain('/api/webhooks/dodo')
+  expect(apiBundle).toContain('/checkout')
 
   if (existsSync('dist/web_app')) {
     const workerSource = listFiles('dist/web_app')

@@ -1,4 +1,4 @@
-import type { CardSizeId, LayoutMode, ThemeId } from './types'
+import type { BorderColor, BorderStyle, CardSizeId, LayoutMode, ThemeId } from './types'
 
 export type CardSize = {
   id: CardSizeId
@@ -41,6 +41,35 @@ export function getCardSize(id: CardSizeId): CardSize {
 
 export function getTheme(id: ThemeId): Theme {
   return THEMES.find((theme) => theme.id === id) ?? THEMES[0]!
+}
+
+export type BorderStyleOption = {
+  id: Exclude<BorderStyle, 'none'>
+  label: string
+}
+
+// Border styles stay thin so a border adds little ink to the card.
+export const BORDER_STYLES: BorderStyleOption[] = [
+  { id: 'hairline', label: 'Thin line' },
+  { id: 'double', label: 'Double line' },
+  { id: 'dashed', label: 'Dashed line' },
+]
+
+export type BorderColorOption = {
+  id: BorderColor
+  label: string
+  hex: string
+}
+
+export const BORDER_COLORS: BorderColorOption[] = [
+  { id: 'ink', label: 'Ink', hex: '#232b28' },
+  { id: 'forest', label: 'Forest', hex: '#2f5a48' },
+  { id: 'clay', label: 'Clay', hex: '#9a5b3f' },
+  { id: 'slate', label: 'Slate', hex: '#41546b' },
+]
+
+export function getBorderColor(id: BorderColor): BorderColorOption {
+  return BORDER_COLORS.find((color) => color.id === id) ?? BORDER_COLORS[0]!
 }
 
 const PORTRAIT_PHOTO_ASPECT = 3 / 4

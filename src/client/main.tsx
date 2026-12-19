@@ -1,16 +1,22 @@
 import { createAuthClient } from 'better-auth/react'
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { createRoot } from 'react-dom/client'
+import { cacheVideo, lookupLocalVideo } from '../browser/video-cache'
 import { cropFromView } from '../shared/crop'
 import { DEMO_EXPERIENCE } from '../shared/demo'
 import {
+  BORDER_COLORS,
+  BORDER_STYLES,
   LANDSCAPE_CARD_SIZES,
   PORTRAIT_CARD_SIZES,
-  THEMES,
   getPhotoAspect,
   isLandscapeCard,
 } from '../shared/layout'
-import { makeQrMatrix } from '../shared/qr'
+import { cardQrUrl, hasLiveQr } from '../shared/links'
+import { muxThumbnailUrl } from '../shared/mux-image'
+import { PASS_PACKAGES, type PassPackageKey } from '../shared/pass'
+import { makeQrMatrix, type QrMatrix } from '../shared/qr'
+import { bestFrames, sampleFrameTimes } from '../shared/trackability'
 import type {
   CardSizeId,
   CropRect,
@@ -18,12 +24,10 @@ import type {
   LayoutMode,
   Session,
   TargetQuality,
-  ThemeId,
   VideoFit,
 } from '../shared/types'
 import {
-  buildPrintPdf,
-  buildTestSheetPdf,
+  analyzeFrameTrackability,
   canvasPngBlob,
   downloadBlob,
   loadImageFromBlob,
@@ -31,7 +35,6 @@ import {
   makeCroppedPhoto,
   makeLuminance,
   qrPngBlob,
-  qrSvgText,
   renderCardSide,
   renderPreview,
   stillPngBlob,
@@ -54,6 +57,7 @@ type ActionErrorSection =
   | 'publish'
   | 'copy'
   | 'downloads'
+  | 'videoDownload'
   | 'test'
 
 type StepId = 'video' | 'photo' | 'layout' | 'publish' | 'downloads' | 'test'
@@ -102,6 +106,43 @@ function callbackErrorFromUrl(): string {
   return SIGN_IN_RETRY
 }
 
+// The prepaid pass UI is deferred. Keep the pass code and backend; set this to true to show it again.
+const PASS_UI_ENABLED = false
+const PASS_BEFORE_KEY = 'stillplay-pass-before'
+
+type CheckoutReturn = {
+  status: 'success' | 'cancelled'
+  projectId: string | null
+  pass: boolean
+  passBefore: number | null
+}
+
+function checkoutReturnFromUrl(): CheckoutReturn | null {
+  const url = new URL(window.location.href)
+  const status = url.searchParams.get('checkout')
+  if (status !== 'success' && status !== 'cancelled') return null
+  const projectId = url.searchParams.get('project')
+  const pass = url.searchParams.get('pass') === '1'
+  url.searchParams.delete('checkout')
+  url.searchParams.delete('project')
+  url.searchParams.delete('pass')
+  window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
+  let passBefore: number | null = null
+  if (pass) {
+    try {
+      const stored = window.sessionStorage.getItem(PASS_BEFORE_KEY)
+      window.sessionStorage.removeItem(PASS_BEFORE_KEY)
+      if (stored !== null) {
+        const value = Number(stored)
+        if (Number.isFinite(value)) passBefore = value
+      }
+    } catch {
+      passBefore = null
+    }
+  }
+  return { status, projectId, pass, passBefore }
+}
+
 async function signInWithGoogle(): Promise<void> {
   try {
     const { error } = await authClient.signIn.social({
@@ -138,11 +179,6 @@ function jsonInit(method: string, body: unknown): RequestInit {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   }
-}
-
-function bytesToBlob(bytes: Uint8Array, type: string): Blob {
-  const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
-  return new Blob([copy], { type })
 }
 
 function formatDuration(seconds: number | null): string {
@@ -277,6 +313,116 @@ function captureVideoFrame(video: HTMLVideoElement, time: number): Promise<strin
   })
 }
 
+type FrameSuggestion = { time: number; quality: TargetQuality }
+
+const QUALITY_SUMMARY_LABEL: Record<TargetQuality['level'], string> = {
+  good: 'Good',
+  weak: 'Weak',
+  flat: 'Too flat',
+}
+
+// Score Mux thumbnails near the 1600px width used when a frame is picked.
+const MUX_SUGGESTION_WIDTH = 960
+
+function waitForVideoFrame(video: HTMLVideoElement, time: number): Promise<void> {
+  const duration =
+    Number.isFinite(video.duration) && video.duration > 0 ? video.duration : time + 1
+  const target = Math.max(0, Math.min(time, Math.max(0, duration - 0.05)))
+  if (video.readyState >= 2 && Math.abs(video.currentTime - target) < 0.01) {
+    return Promise.resolve()
+  }
+  return new Promise((resolve, reject) => {
+    let timer = 0
+    const finish = (error?: Error) => {
+      window.clearTimeout(timer)
+      video.removeEventListener('seeked', onSeeked)
+      video.removeEventListener('error', onError)
+      if (error) reject(error)
+      else resolve()
+    }
+    const onSeeked = () => finish()
+    const onError = () => finish(new Error('Could not read that frame.'))
+    timer = window.setTimeout(() => finish(new Error('Could not read that frame.')), 8000)
+    video.addEventListener('seeked', onSeeked)
+    video.addEventListener('error', onError)
+    video.currentTime = target
+  })
+}
+
+function loadAnalysisVideo(url: string): Promise<HTMLVideoElement> {
+  return new Promise((resolve, reject) => {
+    const video = document.createElement('video')
+    // Allow pixel reads when the video is served from another origin, such as Mux.
+    video.crossOrigin = 'anonymous'
+    video.muted = true
+    video.playsInline = true
+    video.preload = 'auto'
+    const timer = window.setTimeout(() => {
+      cleanup()
+      reject(new Error('The video did not load.'))
+    }, 15000)
+    const cleanup = () => {
+      window.clearTimeout(timer)
+      video.removeEventListener('loadeddata', onReady)
+      video.removeEventListener('error', onError)
+    }
+    const onReady = () => {
+      cleanup()
+      resolve(video)
+    }
+    const onError = () => {
+      cleanup()
+      reject(new Error('The video did not load.'))
+    }
+    video.addEventListener('loadeddata', onReady)
+    video.addEventListener('error', onError)
+    video.src = url
+  })
+}
+
+async function scoreMuxFrames(
+  playbackId: string,
+  times: number[],
+  aspect: number,
+): Promise<FrameSuggestion[]> {
+  return Promise.all(
+    times.map(async (time) => {
+      const image = await loadImageFromUrl(
+        muxThumbnailUrl({ playbackId, time, width: MUX_SUGGESTION_WIDTH }),
+      )
+      return {
+        time,
+        quality: analyzeFrameTrackability(image, image.naturalWidth, image.naturalHeight, aspect),
+      }
+    }),
+  )
+}
+
+async function scoreVideoFrames(
+  mp4Url: string,
+  times: number[],
+  aspect: number,
+  isCancelled: () => boolean,
+): Promise<FrameSuggestion[]> {
+  const element = await loadAnalysisVideo(mp4Url)
+  try {
+    const scored: FrameSuggestion[] = []
+    for (const time of times) {
+      if (isCancelled()) break
+      await waitForVideoFrame(element, time)
+      if (!element.videoWidth || !element.videoHeight) continue
+      scored.push({
+        time,
+        quality: analyzeFrameTrackability(element, element.videoWidth, element.videoHeight, aspect),
+      })
+    }
+    return scored
+  } finally {
+    element.removeAttribute('src')
+    element.load()
+  }
+}
+
 const LANDING_STEPS = [
   {
     title: 'Upload a clip',
@@ -299,11 +445,11 @@ const LANDING_FEATURES = [
   },
   {
     title: 'Print-ready files',
-    body: 'Download 300-DPI PNGs and PDFs with bleed, cut marks, and a flip-alignment test sheet.',
+    body: 'Download 300-DPI PNGs of the QR code, the still photo, and the full card.',
   },
   {
     title: 'QR built in',
-    body: 'The card gets a high error correction QR code. You can also export the QR as SVG or PNG for your own design.',
+    body: 'The card gets a high error correction QR code. You can also export the QR as a PNG for your own design.',
   },
   {
     title: 'Two layouts',
@@ -330,7 +476,7 @@ const LANDING_FAQ = [
   },
   {
     q: 'What card sizes can I print?',
-    a: 'Portrait and landscape cards in 4 × 6 in, 5 × 7 in, and A6. Landscape cards use a 4:3 photo window. All sizes include simple paper colours and an optional short caption.',
+    a: 'Portrait and landscape cards in 4 × 6 in, 5 × 7 in, and A6. Landscape cards use a 4:3 photo window. Cards print on plain white paper with an optional thin border and optional short caption.',
   },
 ]
 
@@ -403,7 +549,7 @@ function Landing({ session, error }: { session: Session | null; error: string })
             ) : null}
             <ul className="landing-points" aria-label="Highlights">
               <li>4 × 6 in, 5 × 7 in, and A6</li>
-              <li>Print-ready PDFs</li>
+              <li>Print-ready PNGs</li>
               <li>No app to install</li>
             </ul>
           </div>
@@ -493,7 +639,7 @@ function Landing({ session, error }: { session: Session | null; error: string })
         <section id="printing" className="landing-section">
           <div className="landing-section-head">
             <span className="eyebrow">Printing</span>
-            <h2>Print at 100%. Cut on the marks.</h2>
+            <h2>Print at 100%.</h2>
           </div>
           <div className="landing-specs">
             <div className="landing-spec">
@@ -510,12 +656,12 @@ function Landing({ session, error }: { session: Session | null; error: string })
             </div>
             <div className="landing-spec">
               <strong>300 DPI</strong>
-              <span>PNG and PDF files</span>
+              <span>PNG files</span>
             </div>
           </div>
           <p className="landing-print-note">
-            Each PDF includes bleed, cut marks, and a flip-alignment test sheet for front-and-back
-            cards. Keep the QR at least 25 mm wide on the printed card.
+            Download the QR, still photo, and full card as 300-DPI PNGs. Keep the QR at least 25 mm
+            wide on the printed card.
           </p>
         </section>
 
@@ -524,7 +670,7 @@ function Landing({ session, error }: { session: Session | null; error: string })
             <span className="eyebrow">Try it</span>
             <h2>See a card play on your phone.</h2>
             <p>
-              Open the demo card PDF on a screen or print it at 100%, then point your phone at the
+              Open the demo card PNG on a screen or print it at 100%, then point your phone at the
               photo.
             </p>
           </div>
@@ -585,9 +731,116 @@ function StatusBadge({ experience }: { experience: Experience }) {
   return <span className={`status-badge status-${experience.status}`}>{label}</span>
 }
 
+function QrPreview({ matrix }: { matrix: QrMatrix }) {
+  const total = matrix.size + 8
+  return (
+    <svg
+      className="qr-preview"
+      viewBox={`0 0 ${total} ${total}`}
+      shapeRendering="crispEdges"
+      role="img"
+      aria-label="QR code preview"
+    >
+      <rect width={total} height={total} fill="#ffffff" />
+      {Array.from({ length: matrix.size * matrix.size }, (_, index) =>
+        matrix.data[index] === 1 ? (
+          <rect
+            key={index}
+            x={4 + (index % matrix.size)}
+            y={4 + Math.floor(index / matrix.size)}
+            width="1"
+            height="1"
+            fill="#000000"
+          />
+        ) : null,
+      )}
+    </svg>
+  )
+}
+
+function PreviewLinkPanel({
+  experience,
+  ready,
+  copied,
+  busy,
+  onCopy,
+  onCreate,
+  onReplace,
+  onRevoke,
+  notice,
+}: {
+  experience: Experience
+  ready: boolean
+  copied: boolean
+  busy: boolean
+  onCopy: () => void
+  onCreate: () => void
+  onReplace: () => void
+  onRevoke: () => void
+  notice: string | null
+}) {
+  return (
+    <div className="public-link">
+      <span className="label">Private preview link</span>
+      {!ready ? (
+        <p className="note">
+          Add a video and save the photo window to test your card on a phone before you publish.
+        </p>
+      ) : experience.previewUrl ? (
+        <>
+          <div className="link-row">
+            <a href={experience.previewUrl} target="_blank" rel="noreferrer">
+              {experience.previewUrl}
+            </a>
+            <button className="secondary" onClick={onCopy}>
+              {copied ? 'Copied' : 'Copy link'}
+            </button>
+            <a
+              className="button secondary"
+              href={experience.previewUrl}
+              target="_blank"
+              rel="noreferrer"
+            >
+              Open
+            </a>
+          </div>
+          <p className="note">
+            Private. Anyone with this link can open it. Draft cards use this link in their QR.
+          </p>
+          <div className="button-row preview-link-actions">
+            <button className="secondary" onClick={onReplace} disabled={busy}>
+              {busy ? 'Saving…' : 'Replace link'}
+            </button>
+            <button className="secondary" onClick={onRevoke} disabled={busy}>
+              Turn off
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="button-row">
+            <button className="secondary" onClick={onCreate} disabled={busy}>
+              {busy ? 'Creating…' : 'Create preview link'}
+            </button>
+          </div>
+          <p className="note">Private. Only people with this link can open it.</p>
+        </>
+      )}
+      {notice && (
+        <p className="warning" role="status">
+          {notice}
+        </p>
+      )}
+    </div>
+  )
+}
+
 function App() {
   const [session, setSession] = useState<Session | null>(null)
   const [loaded, setLoaded] = useState(false)
+  const [checkoutReturn, setCheckoutReturn] = useState<CheckoutReturn | null>(() =>
+    checkoutReturnFromUrl(),
+  )
   const [experiences, setExperiences] = useState<Experience[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [error, setError] = useState<string>(() => callbackErrorFromUrl())
@@ -602,8 +855,23 @@ function App() {
   const [sourceBusy, setSourceBusy] = useState(false)
   const [targetBusy, setTargetBusy] = useState(false)
   const [publishBusy, setPublishBusy] = useState(false)
+  const [deleting, setDeleting] = useState(false)
+  const [checkoutBusy, setCheckoutBusy] = useState(false)
+  const [passCheckoutBusy, setPassCheckoutBusy] = useState<PassPackageKey | null>(null)
+  const [previewLinkBusy, setPreviewLinkBusy] = useState(false)
+  const [previewLinkNotice, setPreviewLinkNotice] = useState<{
+    experienceId: string
+    message: string
+  } | null>(null)
   const [downloadBusy, setDownloadBusy] = useState('')
+  const [previewSource, setPreviewSource] = useState<{
+    key: string
+    src: string
+    cached: boolean
+  } | null>(null)
+  const previewCacheRequested = useRef('')
   const [copied, setCopied] = useState(false)
+  const [copiedPreview, setCopiedPreview] = useState(false)
   const [patchState, setPatchState] = useState<
     Partial<Record<'title' | 'layout', 'saving' | 'saved'>>
   >({})
@@ -616,8 +884,13 @@ function App() {
   const stepTabsRef = useRef<HTMLDivElement>(null)
   const scrollToTabsOnStepChange = useRef(false)
 
-  const [frameTime, setFrameTime] = useState(0.5)
-  const [framePreviewTime, setFramePreviewTime] = useState(0.5)
+  const [frameTime, setFrameTime] = useState(0)
+  const [framePreviewTime, setFramePreviewTime] = useState(0)
+  const [frameSuggestions, setFrameSuggestions] = useState<{
+    busy: boolean
+    failed: boolean
+    items: FrameSuggestion[]
+  }>({ busy: false, failed: false, items: [] })
   const [localFrameUrl, setLocalFrameUrl] = useState('')
   const [zoom, setZoom] = useState(1)
   const [offsetX, setOffsetX] = useState(0)
@@ -633,6 +906,7 @@ function App() {
     front?: string
     back?: string
   }>({})
+  const [stillPreviewUrl, setStillPreviewUrl] = useState('')
   const [previewBusy, setPreviewBusy] = useState(false)
   const [titleDraft, setTitleDraft] = useState('')
   const [captionDraft, setCaptionDraft] = useState('')
@@ -643,6 +917,10 @@ function App() {
   const imageFileInputRef = useRef<HTMLInputElement>(null)
 
   const experience = experiences.find((item) => item.id === selectedId) ?? null
+  const previewLinkNoticeText =
+    previewLinkNotice && previewLinkNotice.experienceId === experience?.id
+      ? previewLinkNotice.message
+      : null
   const videoReady = Boolean(
     experience && experience.video.status === 'ready' && experience.video.mp4Url,
   )
@@ -651,6 +929,26 @@ function App() {
   function updateExperience(updated: Experience) {
     setExperiences((previous) =>
       previous.map((item) => (item.id === updated.id ? updated : item)),
+    )
+  }
+
+  // A background status check can be older than an edit saved while it ran, so
+  // it only replaces the video state.
+  function updateVideoFromPoll(updated: Experience) {
+    setExperiences((previous) =>
+      previous.map((item) =>
+        item.id === updated.id
+          ? {
+              ...item,
+              status: updated.status,
+              slug: updated.slug,
+              publicUrl: updated.publicUrl,
+              previewUrl: updated.previewUrl,
+              video: updated.video,
+              updatedAt: updated.updatedAt,
+            }
+          : item,
+      ),
     )
   }
 
@@ -665,7 +963,13 @@ function App() {
           const result = await request<{ experiences: Experience[] }>('/api/experiences')
           if (!live) return
           setExperiences(result.experiences)
-          setSelectedId((previous) => previous || result.experiences[0]?.id || null)
+          const returnedProject =
+            checkoutReturn?.projectId &&
+            result.experiences.some((item) => item.id === checkoutReturn.projectId)
+              ? checkoutReturn.projectId
+              : null
+          if (checkoutReturn?.status === 'success' && !returnedProject) setCheckoutReturn(null)
+          setSelectedId((previous) => previous || returnedProject || result.experiences[0]?.id || null)
         }
       } catch (e) {
         if (live) setError(e instanceof Error ? e.message : 'Could not load the studio.')
@@ -677,6 +981,82 @@ function App() {
       live = false
     }
   }, [])
+
+  // After the payment provider sends the buyer back, poll briefly for the webhook to unlock publishing.
+  useEffect(() => {
+    if (!loaded || !session?.paywall || checkoutReturn?.status !== 'success') return
+    const passReady = (pass: Session['pass']) =>
+      checkoutReturn.pass
+        ? checkoutReturn.passBefore === null
+          ? pass.active
+          : pass.expiresAt !== checkoutReturn.passBefore
+        : false
+    if (checkoutReturn.pass) {
+      if (session && passReady(session.pass)) {
+        setCheckoutReturn(null)
+        return
+      }
+    } else {
+      if (!selectedId || selectedId !== checkoutReturn.projectId) return
+      if (experience?.id === selectedId && experience.payment.status === 'paid') {
+        setCheckoutReturn(null)
+        return
+      }
+    }
+    let live = true
+    let attempts = 0
+    let timer: number | undefined
+    const check = async () => {
+      attempts += 1
+      try {
+        if (checkoutReturn.pass) {
+          const current = await request<Session>('/api/session')
+          if (!live) return
+          setSession(current)
+          if (passReady(current.pass)) {
+            setCheckoutReturn(null)
+            return
+          }
+        } else {
+          const result = await request<{ experience: Experience }>(
+            `/api/experiences/${selectedId}`,
+          )
+          if (!live) return
+          updateExperience(result.experience)
+          if (result.experience.payment.status === 'paid') {
+            setCheckoutReturn(null)
+            return
+          }
+        }
+      } catch {
+        // Keep polling; the next tick may succeed.
+      }
+      if (!live) return
+      if (attempts >= 5) {
+        setCheckoutReturn(null)
+        setActionError({
+          section: 'publish',
+          message: 'Payment is still processing. Refresh the page in a moment.',
+        })
+        return
+      }
+      timer = window.setTimeout(() => void check(), 2000)
+    }
+    timer = window.setTimeout(() => void check(), 1200)
+    return () => {
+      live = false
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [
+    loaded,
+    checkoutReturn,
+    selectedId,
+    experience?.id,
+    experience?.payment.status,
+    session?.pass.active,
+    session?.pass.expiresAt,
+    session?.paywall,
+  ])
 
   useEffect(() => {
     setActionError(null)
@@ -729,7 +1109,7 @@ function App() {
           const result = await request<{ experience: Experience }>(
             `/api/experiences/${id}/video-status`,
           )
-          updateExperience(result.experience)
+          updateVideoFromPoll(result.experience)
         } catch {
           // Keep polling; the next tick may succeed.
         }
@@ -816,6 +1196,38 @@ function App() {
     )
   }, [sourceImage, cropResult])
 
+  // Start the frame picker at the beginning when a video or project changes.
+  useEffect(() => {
+    setFrameTime(0)
+    setFramePreviewTime(0)
+  }, [experience?.id, experience?.video.mp4Url, experience?.video.playbackId])
+
+  // Resolve the preview source before setting video src, so a cached video
+  // never starts a wasted Mux request first. The key blocks a stale source
+  // after a project switch.
+  const previewMp4Url = experience?.video.status === 'ready' ? experience.video.mp4Url : null
+  const previewKey = previewMp4Url && experience ? `${experience.id}|${previewMp4Url}` : ''
+  const previewReadySource =
+    previewSource && previewSource.key === previewKey ? previewSource : null
+  useEffect(() => {
+    previewCacheRequested.current = ''
+    if (!previewKey || !previewMp4Url) return
+    let live = true
+    let objectUrl = ''
+    void lookupLocalVideo({ videoUrl: previewMp4Url }).then((cached) => {
+      if (!live) {
+        if (cached) URL.revokeObjectURL(cached)
+        return
+      }
+      if (cached) objectUrl = cached
+      setPreviewSource({ key: previewKey, src: cached || previewMp4Url, cached: Boolean(cached) })
+    })
+    return () => {
+      live = false
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [previewKey, previewMp4Url])
+
   // Keep the frame picker inside the current video.
   useEffect(() => {
     const max = Math.max(0.1, (experience?.video.duration || 1) - 0.05)
@@ -831,7 +1243,7 @@ function App() {
   // Capture a frame preview from videos without Mux thumbnails (the sample clip).
   useEffect(() => {
     const video = videoPreviewRef.current
-    if (!video || !videoReady || experience?.video.playbackId) {
+    if (!video || !videoReady || experience?.video.playbackId || !previewReadySource) {
       setLocalFrameUrl('')
       return
     }
@@ -852,14 +1264,77 @@ function App() {
     experience?.video.mp4Url,
     experience?.video.playbackId,
     videoReady,
+    previewReadySource?.src,
     framePreviewTime,
   ])
 
+  // Score evenly spaced frames so the best tracking frames sit beside the frame picker.
+  useEffect(() => {
+    const video = experience?.video
+    const times =
+      activeStep === 'photo' && videoReady && video?.duration ? sampleFrameTimes(video.duration) : []
+    if (!video || (!video.playbackId && !video.mp4Url) || !times.length) {
+      setFrameSuggestions({ busy: false, failed: false, items: [] })
+      return
+    }
+    const { playbackId, mp4Url } = video
+    let live = true
+    setFrameSuggestions({ busy: true, failed: false, items: [] })
+    void (async () => {
+      let scored: FrameSuggestion[] = []
+      if (playbackId) {
+        try {
+          scored = await scoreMuxFrames(playbackId, times, cardPhotoAspect)
+        } catch {
+          scored = []
+        }
+      }
+      if (live && !scored.length && mp4Url) {
+        try {
+          scored = await scoreVideoFrames(mp4Url, times, cardPhotoAspect, () => !live)
+        } catch {
+          scored = []
+        }
+      }
+      if (!live) return
+      setFrameSuggestions({
+        busy: false,
+        failed: scored.length === 0,
+        items: bestFrames(scored),
+      })
+    })()
+    return () => {
+      live = false
+    }
+  }, [
+    activeStep,
+    experience?.id,
+    experience?.video.playbackId,
+    experience?.video.mp4Url,
+    experience?.video.duration,
+    videoReady,
+    cardPhotoAspect,
+  ])
+
+  const isDraft = experience?.status === 'draft'
+  const isDisabled = experience?.status === 'disabled'
+  const isUnpublished = Boolean(experience && experience.status !== 'published')
+
   const qrUrl = useMemo(() => {
     if (!experience || !session) return ''
-    if (experience.slug) return `${session.publicBaseUrl}/e/${experience.slug}`
-    return `${session.publicBaseUrl}/e/preview`
-  }, [experience?.slug, session?.publicBaseUrl])
+    return cardQrUrl({
+      status: experience.status,
+      slug: experience.slug,
+      previewUrl: experience.previewUrl,
+      publicBaseUrl: session.publicBaseUrl,
+    })
+  }, [experience?.status, experience?.slug, experience?.previewUrl, session?.publicBaseUrl])
+
+  const qrLive = Boolean(qrUrl && experience && hasLiveQr(experience))
+  const qrPreviewMatrix = useMemo(
+    () => (qrLive && qrUrl ? makeQrMatrix(qrUrl) : null),
+    [qrLive, qrUrl],
+  )
 
   const savedCrop = experience?.target.meta?.crop ?? null
   const savedCropKey = savedCrop ? JSON.stringify(savedCrop) : ''
@@ -873,14 +1348,18 @@ function App() {
     return {
       mode: experience.layout.mode,
       cardSize: experience.layout.cardSize,
-      theme: experience.layout.theme,
+      // Cards print on plain white paper to keep ink use low.
+      theme: 'white',
+      borderStyle: experience.layout.borderStyle,
+      borderColor: experience.layout.borderColor,
       caption: captionDraft.trim(),
       qrUrl,
     }
   }, [
     experience?.layout.mode,
     experience?.layout.cardSize,
-    experience?.layout.theme,
+    experience?.layout.borderStyle,
+    experience?.layout.borderColor,
     captionDraft,
     qrUrl,
   ])
@@ -897,7 +1376,7 @@ function App() {
     void (async () => {
       try {
         const landscape = savedCrop.width > savedCrop.height
-        const { canvas } = await makeCroppedPhoto(
+        const canvas = makeCroppedPhoto(
           sourceImage,
           savedCrop,
           landscape ? 800 : 600,
@@ -905,7 +1384,6 @@ function App() {
         )
         const assets: PrintAssets = {
           photo: canvas,
-          photoJpeg: new Uint8Array(),
           qr: makeQrMatrix(qrUrl),
         }
         const next: { single?: string; front?: string; back?: string } = {}
@@ -930,10 +1408,37 @@ function App() {
     savedCropKey,
     printOptions?.mode,
     printOptions?.cardSize,
-    printOptions?.theme,
+    printOptions?.borderStyle,
+    printOptions?.borderColor,
     printOptions?.caption,
     qrUrl,
   ])
+
+  // Small preview of the saved photo window for the Downloads step.
+  useEffect(() => {
+    if (!sourceImage || !savedCrop) {
+      setStillPreviewUrl('')
+      return
+    }
+    let live = true
+    void (async () => {
+      try {
+        const landscape = savedCrop.width > savedCrop.height
+        const canvas = makeCroppedPhoto(
+          sourceImage,
+          savedCrop,
+          landscape ? 320 : 240,
+          landscape ? 240 : 320,
+        )
+        if (live) setStillPreviewUrl(canvas.toDataURL('image/png'))
+      } catch {
+        if (live) setStillPreviewUrl('')
+      }
+    })()
+    return () => {
+      live = false
+    }
+  }, [sourceImage, savedCropKey])
 
   async function createExperience() {
     if (creating) return
@@ -1180,9 +1685,10 @@ function App() {
     }
   }
 
-  async function useFrame() {
+  async function useFrameAt(time: number) {
     if (!experience || sourceBusy) return
     if (!confirmReplace('photo')) return
+    setFrameTime(time)
     setSourceBusy(true)
     setActionError(null)
     try {
@@ -1190,11 +1696,11 @@ function App() {
       if (!experience.video.playbackId) {
         const video = videoPreviewRef.current
         if (!video) throw new Error('Could not read that frame.')
-        dataUrl = await captureVideoFrame(video, frameTime)
+        dataUrl = await captureVideoFrame(video, time)
       }
       const result = await request<{ experience: Experience }>(
         `/api/experiences/${experience.id}/source`,
-        jsonInit('POST', { kind: 'frame', time: frameTime, dataUrl }),
+        jsonInit('POST', { kind: 'frame', time, dataUrl }),
       )
       updateExperience(result.experience)
     } catch (e) {
@@ -1205,6 +1711,10 @@ function App() {
     } finally {
       setSourceBusy(false)
     }
+  }
+
+  async function useFrame() {
+    await useFrameAt(frameTime)
   }
 
   async function saveTarget() {
@@ -1232,6 +1742,67 @@ function App() {
     }
   }
 
+  async function startCheckout() {
+    if (!experience || checkoutBusy) return
+    setCheckoutBusy(true)
+    setActionError(null)
+    try {
+      const result = await request<{
+        paid: boolean
+        checkoutUrl: string | null
+        experience?: Experience
+      }>(`/api/experiences/${experience.id}/checkout`, { method: 'POST' })
+      if (result.checkoutUrl) {
+        window.location.assign(result.checkoutUrl)
+        return
+      }
+      if (result.experience) updateExperience(result.experience)
+      setCheckoutBusy(false)
+    } catch (e) {
+      setActionError({
+        section: 'publish',
+        message: e instanceof Error ? e.message : 'Could not start checkout. Please try again.',
+      })
+      setCheckoutBusy(false)
+    }
+  }
+
+  async function startPassCheckout(packageKey: PassPackageKey) {
+    if (passCheckoutBusy) return
+    setPassCheckoutBusy(packageKey)
+    setActionError(null)
+    try {
+      try {
+        if (session?.pass.expiresAt != null) {
+          window.sessionStorage.setItem(PASS_BEFORE_KEY, String(session.pass.expiresAt))
+        } else {
+          window.sessionStorage.removeItem(PASS_BEFORE_KEY)
+        }
+      } catch {
+        // The return poll falls back to waiting for an active pass.
+      }
+      const result = await request<{
+        checkoutUrl: string | null
+        pass: Session['pass']
+      }>('/api/billing/pass/checkout', jsonInit('POST', { package: packageKey }))
+      if (result.checkoutUrl) {
+        window.location.assign(result.checkoutUrl)
+        return
+      }
+      setSession((previous) => (previous ? { ...previous, pass: result.pass } : previous))
+      setPassCheckoutBusy(null)
+    } catch (e) {
+      setActionError({
+        section: 'publish',
+        message:
+          e instanceof Error
+            ? e.message
+            : 'Could not start pass checkout. Please try again.',
+      })
+      setPassCheckoutBusy(null)
+    }
+  }
+
   async function publish() {
     if (!experience || publishBusy) return
     setPublishBusy(true)
@@ -1242,6 +1813,7 @@ function App() {
         { method: 'POST' },
       )
       updateExperience(result.experience)
+      setPreviewLinkNotice(null)
     } catch (e) {
       setActionError({
         section: 'publish',
@@ -1273,8 +1845,15 @@ function App() {
   }
 
   async function removeExperience() {
-    if (!experience) return
-    if (!window.confirm(`Delete “${experience.title}”? This cannot be undone.`)) return
+    if (!experience || deleting) return
+    if (
+      !window.confirm(
+        `Delete “${experience.title}”? This also deletes its video from Mux. This cannot be undone.`,
+      )
+    ) {
+      return
+    }
+    setDeleting(true)
     setActionError(null)
     try {
       await request(`/api/experiences/${experience.id}`, { method: 'DELETE' })
@@ -1286,6 +1865,8 @@ function App() {
         section: 'title',
         message: e instanceof Error ? e.message : 'Could not delete this project.',
       })
+    } finally {
+      setDeleting(false)
     }
   }
 
@@ -1303,16 +1884,121 @@ function App() {
     }
   }
 
+  async function copyPreviewLink() {
+    if (!experience?.previewUrl) return
+    try {
+      await navigator.clipboard.writeText(experience.previewUrl)
+      setCopiedPreview(true)
+      window.setTimeout(() => setCopiedPreview(false), 1800)
+    } catch {
+      setActionError({
+        section: 'copy',
+        message: 'Could not copy the link. Select and copy it instead.',
+      })
+    }
+  }
+
+  async function createPreviewLink() {
+    if (!experience || previewLinkBusy) return
+    setPreviewLinkBusy(true)
+    setActionError(null)
+    try {
+      const result = await request<{ experience: Experience }>(
+        `/api/experiences/${experience.id}/preview-link`,
+        { method: 'POST' },
+      )
+      updateExperience(result.experience)
+      setPreviewLinkNotice({
+        experienceId: experience.id,
+        message:
+          'Preview link created. Download or print draft cards to put this link in their QR.',
+      })
+    } catch (e) {
+      setActionError({
+        section: 'copy',
+        message: e instanceof Error ? e.message : 'Could not create the preview link.',
+      })
+    } finally {
+      setPreviewLinkBusy(false)
+    }
+  }
+
+  async function replacePreviewLink() {
+    if (!experience || previewLinkBusy) return
+    if (
+      !window.confirm(
+        'Replace the preview link? The old link and old draft card QR codes stop working right away.',
+      )
+    )
+      return
+    setPreviewLinkBusy(true)
+    setActionError(null)
+    try {
+      const result = await request<{ experience: Experience }>(
+        `/api/experiences/${experience.id}/preview-link`,
+        jsonInit('POST', { renew: true }),
+      )
+      updateExperience(result.experience)
+      setCopiedPreview(false)
+      setPreviewLinkNotice({
+        experienceId: experience.id,
+        message:
+          'Preview link replaced. Old draft cards and downloaded files no longer work. Download or print the card again to get the new QR.',
+      })
+    } catch (e) {
+      setActionError({
+        section: 'copy',
+        message: e instanceof Error ? e.message : 'Could not replace the preview link.',
+      })
+    } finally {
+      setPreviewLinkBusy(false)
+    }
+  }
+
+  async function revokePreviewLink() {
+    if (!experience || previewLinkBusy) return
+    if (
+      !window.confirm(
+        'Turn off the preview link? The old link and draft card QR codes stop working right away.',
+      )
+    )
+      return
+    setPreviewLinkBusy(true)
+    setActionError(null)
+    try {
+      const result = await request<{ experience: Experience }>(
+        `/api/experiences/${experience.id}/preview-link`,
+        { method: 'DELETE' },
+      )
+      updateExperience(result.experience)
+      setCopiedPreview(false)
+      setPreviewLinkNotice({
+        experienceId: experience.id,
+        message:
+          'Preview link turned off. Old draft cards and downloaded files no longer work. Create a preview link or publish to get a working QR.',
+      })
+    } catch (e) {
+      setActionError({
+        section: 'copy',
+        message: e instanceof Error ? e.message : 'Could not turn off the preview link.',
+      })
+    } finally {
+      setPreviewLinkBusy(false)
+    }
+  }
+
   async function withFullAssets<T>(fn: (assets: PrintAssets) => Promise<T>): Promise<T> {
-    if (!sourceImage || !savedCrop || !qrUrl) throw new Error('Save the photo window first.')
+    if (!savedCrop) throw new Error('Save the photo window first.')
+    if (!sourceImage) throw new Error('The photo is still loading. Try again in a moment.')
+    if (!qrUrl) throw new Error('The QR code is not ready. Refresh the page and try again.')
     const landscape = savedCrop.width > savedCrop.height
-    const { canvas, jpegBytes } = await makeCroppedPhoto(
+    const canvas = makeCroppedPhoto(
       sourceImage,
       savedCrop,
       landscape ? 1600 : 1200,
       landscape ? 1200 : 1600,
     )
-    return fn({ photo: canvas, photoJpeg: jpegBytes, qr: makeQrMatrix(qrUrl) })
+    return fn({ photo: canvas, qr: makeQrMatrix(qrUrl) })
   }
 
   async function runDownload(
@@ -1344,45 +2030,45 @@ function App() {
     })
   }
 
-  function downloadQrSvg() {
-    void runDownload('qrsvg', async () => {
-      const svg = await qrSvgText(qrUrl)
-      downloadBlob(new Blob([svg], { type: 'image/svg+xml' }), 'qr.svg')
-    })
-  }
-
   function downloadQrPng() {
+    if (!qrLive) return
     void runDownload('qrpng', async () => {
-      downloadBlob(await qrPngBlob(makeQrMatrix(qrUrl), 1024), 'qr.png')
-    })
-  }
-
-  function downloadPrintPdf() {
-    if (!printOptions) return
-    void runDownload('pdf', async () => {
-      await withFullAssets(async (assets) => {
-        const bytes = await buildPrintPdf(printOptions, assets)
-        downloadBlob(bytesToBlob(bytes, 'application/pdf'), 'print.pdf')
-      })
+      downloadBlob(await qrPngBlob(makeQrMatrix(qrUrl)), 'qr-code-300dpi.png')
     })
   }
 
   function downloadCardPng(side: CardSide) {
-    if (!printOptions) return
+    if (!printOptions || !qrLive) return
     void runDownload(`card-${side}`, async () => {
       await withFullAssets(async (assets) => {
-        const canvas = renderCardSide(side, printOptions, assets, 300)
+        const canvas = renderCardSide(side, printOptions, assets)
         downloadBlob(await canvasPngBlob(canvas), `${side === 'single' ? 'card' : side}-300dpi.png`)
       })
     })
   }
 
-  function downloadTestSheet() {
-    if (!printOptions) return
-    void runDownload('test', async () => {
-      const bytes = await buildTestSheetPdf(printOptions)
-      downloadBlob(bytesToBlob(bytes, 'application/pdf'), 'alignment-test.pdf')
-    })
+  function downloadVideo() {
+    const mp4Url = experience?.video.mp4Url
+    if (!mp4Url) return
+    const rawName = experience?.video.fileName || experience?.title || 'stillplay-video'
+    const base =
+      rawName
+        .replace(/\.[^.]+$/, '')
+        .replace(/[^a-zA-Z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'stillplay-video'
+    void runDownload(
+      'video',
+      async () => {
+        const response = await fetch(mp4Url)
+        if (!response.ok) {
+          throw new Error('The video file could not be downloaded. Please try again.')
+        }
+        const blob = await response.blob()
+        if (!blob.size) throw new Error('The video file was empty. Please try again.')
+        downloadBlob(blob, `${base}.mp4`)
+      },
+      'videoDownload',
+    )
   }
 
   function downloadDemoCard() {
@@ -1398,13 +2084,13 @@ function App() {
         originalWidth: image.naturalWidth,
         originalHeight: image.naturalHeight,
       }
-      const { canvas, jpegBytes } = await makeCroppedPhoto(image, crop, 1200, 1600)
+      const canvas = makeCroppedPhoto(image, crop, 1200, 1600)
       const assets: PrintAssets = {
         photo: canvas,
-        photoJpeg: jpegBytes,
         qr: makeQrMatrix(qrUrl),
       }
-      const bytes = await buildPrintPdf(
+      const card = renderCardSide(
+        'single',
         {
           mode: 'together',
           cardSize: '4x6',
@@ -1414,11 +2100,16 @@ function App() {
         },
         assets,
       )
-      downloadBlob(bytesToBlob(bytes, 'application/pdf'), 'demo-card.pdf')
+      downloadBlob(await canvasPngBlob(card), 'demo-card.png')
     }, 'test')
   }
 
   const quality = experience?.target.meta?.quality ?? null
+  const passActive = Boolean(session?.pass.active)
+  const paywallOn = Boolean(session?.paywall)
+  const passEndsLabel = session?.pass.expiresAt
+    ? new Date(session.pass.expiresAt).toLocaleDateString()
+    : null
   const canPublish = Boolean(
     experience &&
       videoReady &&
@@ -1427,10 +2118,17 @@ function App() {
       quality &&
       quality.level !== 'flat',
   )
-  const isDraftQr = Boolean(experience && experience.status !== 'published')
-  const isDisabled = experience?.status === 'disabled'
+  const previewReady = Boolean(
+    experience && videoReady && experience.source.hasSource && experience.target.hasTarget,
+  )
+  const usesPreviewQr = Boolean(isDraft && experience?.previewUrl)
+  const qrKindLabel = usesPreviewQr ? 'Preview QR' : isDraft ? 'Draft QR · not live' : null
   const frameThumbUrl = experience?.video.playbackId
-    ? `${session?.imageBaseUrl || 'https://image.mux.com'}/${experience.video.playbackId}/thumbnail.jpg?time=${framePreviewTime}&width=480&fit_mode=preserve`
+    ? muxThumbnailUrl({
+        playbackId: experience.video.playbackId,
+        time: framePreviewTime,
+        width: 480,
+      })
     : localFrameUrl
 
   if (!loaded) {
@@ -1453,15 +2151,38 @@ function App() {
       </p>
     ) : null
 
+  const passPackageButtons = PASS_PACKAGES.map((pkg) => (
+    <button
+      key={pkg.key}
+      type="button"
+      className="secondary"
+      onClick={() => void startPassCheckout(pkg.key)}
+      disabled={passCheckoutBusy !== null || session?.billing === 'off'}
+    >
+      {passCheckoutBusy === pkg.key
+        ? 'Starting checkout…'
+        : `${pkg.label} — US$${pkg.priceUsd} / ₱${pkg.pricePhp.toLocaleString('en-US')}`}
+    </button>
+  ))
+
   const activeStepIndex = STEPS.findIndex((step) => step.id === activeStep)
   const previousStep = activeStepIndex > 0 ? STEPS[activeStepIndex - 1] : null
   const nextStep = activeStepIndex < STEPS.length - 1 ? STEPS[activeStepIndex + 1] : null
   const isPublished = experience?.status === 'published'
   const photoDone = Boolean(quality && quality.level !== 'flat' && experience?.target.hasTarget)
+  // Layout choices save as they change. Treat the step as done when the saved
+  // layout is current and the earlier steps it depends on are complete.
+  const layoutDone = Boolean(
+    videoReady &&
+      photoDone &&
+      experience &&
+      captionDraft.trim() === experience.layout.caption &&
+      patchState.layout !== 'saving',
+  )
   const stepDone: Record<StepId, boolean> = {
     video: videoReady,
     photo: photoDone,
-    layout: false,
+    layout: layoutDone,
     publish: isPublished,
     downloads: isPublished,
     test: false,
@@ -1633,8 +2354,12 @@ function App() {
                     <span className="muted small">
                       {experience.slug ? `Link: /e/${experience.slug}` : 'Not published yet'}
                     </span>
-                    <button className="quiet danger" onClick={() => void removeExperience()}>
-                      Delete project
+                    <button
+                      className="quiet danger"
+                      onClick={() => void removeExperience()}
+                      disabled={deleting}
+                    >
+                      {deleting ? 'Deleting…' : 'Delete project'}
                     </button>
                   </div>
                   {stepError('title')}
@@ -1689,10 +2414,16 @@ function App() {
                       <video
                         ref={videoPreviewRef}
                         className="video-preview"
-                        src={experience.video.mp4Url}
+                        src={previewReadySource?.src}
                         controls
                         playsInline
                         preload="metadata"
+                        onPlay={() => {
+                          if (!previewMp4Url || !previewReadySource || previewReadySource.cached) return
+                          if (previewCacheRequested.current === previewMp4Url) return
+                          previewCacheRequested.current = previewMp4Url
+                          void cacheVideo({ videoUrl: previewMp4Url })
+                        }}
                       />
                       <p className="muted small">
                         {experience.video.fileName || 'Video'}
@@ -1782,11 +2513,7 @@ function App() {
                   </div>
                   {stepError('photo')}
 
-                  {!videoReady ? (
-                    <p className="muted">Add a video first.</p>
-                  ) : (
-                    <>
-                      <div className="orientation-row">
+                  <div className="orientation-row">
                         <span className="label">Photo window</span>
                         <div className="segmented">
                           <button
@@ -1809,7 +2536,8 @@ function App() {
                       </div>
 
                       <div className="source-actions">
-                        <div className="frame-picker">
+                        {videoReady ? (
+                          <div className="frame-picker">
                           <label htmlFor="frame-time" className="label">
                             Pick a frame
                           </label>
@@ -1846,7 +2574,57 @@ function App() {
                               </button>
                             </div>
                           </div>
-                        </div>
+                          <div className="frame-suggestions">
+                            <span className="label">Best frames for tracking</span>
+                            {frameSuggestions.busy && (
+                              <p className="note" role="status">
+                                Checking frames…
+                              </p>
+                            )}
+                            {!frameSuggestions.busy && frameSuggestions.failed && (
+                              <p className="note">
+                                Could not check the frames. Pick a frame with the slider.
+                              </p>
+                            )}
+                            {!frameSuggestions.busy && frameSuggestions.items.length > 0 && (
+                              <>
+                                <ul className="frame-suggestion-list">
+                                  {frameSuggestions.items.map((item) => (
+                                    <li key={item.time}>
+                                      <button
+                                        type="button"
+                                        className="frame-suggestion"
+                                        onClick={() => void useFrameAt(item.time)}
+                                        disabled={sourceBusy}
+                                      >
+                                        <span>Use frame at {item.time.toFixed(1)}s</span>
+                                        <span className={`quality quality-${item.quality.level}`}>
+                                          {QUALITY_SUMMARY_LABEL[item.quality.level]} ·{' '}
+                                          {item.quality.score}/100
+                                        </span>
+                                      </button>
+                                    </li>
+                                  ))}
+                                </ul>
+                                <p className="note">
+                                  Scores use the centered{' '}
+                                  {cardLandscape ? '4:3 landscape' : '3:4 portrait'} photo window.
+                                </p>
+                              </>
+                            )}
+                          </div>
+                          </div>
+                        ) : (
+                          <div className="frame-picker frame-picker-waiting">
+                            <span className="label">Pick a frame</span>
+                            <p className="muted small">
+                              {experience.video.status === 'uploading' ||
+                              experience.video.status === 'processing'
+                                ? 'The video is still processing. You can upload an image now. The frame picker will be ready when the video is ready.'
+                                : 'Add a video to pick a frame. You can upload an image and set the photo window now.'}
+                            </p>
+                          </div>
+                        )}
                         <div className="image-picker">
                           <span className="label">Or use an image</span>
                           <div className="button-row">
@@ -1994,8 +2772,6 @@ function App() {
                           </div>
                         </div>
                       )}
-                    </>
-                  )}
                 </section>
 
                 <section
@@ -2069,22 +2845,78 @@ function App() {
                         </optgroup>
                       </select>
 
-                      <span className="label">Paper and border colour</span>
-                      <div className="themes">
-                        {THEMES.map((theme) => (
-                          <button
-                            key={theme.id}
-                            className={`theme-swatch ${experience.layout.theme === theme.id ? 'active' : ''}`}
-                            style={{ background: theme.paper, color: theme.ink }}
-                            onClick={() => void patchExperience({ theme: theme.id as ThemeId })}
-                            aria-label={theme.label}
-                            aria-pressed={experience.layout.theme === theme.id}
-                            title={theme.label}
-                          >
-                            {theme.label}
-                          </button>
-                        ))}
+                      <span className="label">Border</span>
+                      <div className="segmented">
+                        <button
+                          type="button"
+                          className={experience.layout.borderStyle === 'none' ? 'active' : ''}
+                          aria-pressed={experience.layout.borderStyle === 'none'}
+                          onClick={() => void patchExperience({ borderStyle: 'none' })}
+                        >
+                          No border
+                        </button>
+                        <button
+                          type="button"
+                          className={experience.layout.borderStyle !== 'none' ? 'active' : ''}
+                          aria-pressed={experience.layout.borderStyle !== 'none'}
+                          onClick={() => {
+                            if (experience.layout.borderStyle === 'none') {
+                              void patchExperience({ borderStyle: 'hairline' })
+                            }
+                          }}
+                        >
+                          Border
+                        </button>
                       </div>
+                      {experience.layout.borderStyle !== 'none' && (
+                        <>
+                          <span className="label">Border style</span>
+                          <div className="segmented">
+                            {BORDER_STYLES.map((style) => (
+                              <button
+                                key={style.id}
+                                type="button"
+                                className={
+                                  experience.layout.borderStyle === style.id ? 'active' : ''
+                                }
+                                aria-pressed={experience.layout.borderStyle === style.id}
+                                onClick={() =>
+                                  void patchExperience({ borderStyle: style.id })
+                                }
+                              >
+                                {style.label}
+                              </button>
+                            ))}
+                          </div>
+                          <span className="label">Border colour</span>
+                          <div className="border-colors">
+                            {BORDER_COLORS.map((color) => (
+                              <button
+                                key={color.id}
+                                type="button"
+                                className={`border-swatch ${
+                                  experience.layout.borderColor === color.id ? 'active' : ''
+                                }`}
+                                aria-pressed={experience.layout.borderColor === color.id}
+                                onClick={() =>
+                                  void patchExperience({ borderColor: color.id })
+                                }
+                              >
+                                <span
+                                  className="border-dot"
+                                  style={{ background: color.hex }}
+                                  aria-hidden="true"
+                                />
+                                {color.label}
+                              </button>
+                            ))}
+                          </div>
+                        </>
+                      )}
+                      <p className="note">
+                        Cards print on plain white paper to keep ink use low. A border adds only a
+                        thin line.
+                      </p>
 
                       <label className="label" htmlFor="caption">
                         Short caption (optional)
@@ -2126,16 +2958,20 @@ function App() {
 
                     <div className={`preview-area ${cropOutOfDate ? 'stale' : ''}`}>
                       {(previewUrls.single || previewUrls.front || previewUrls.back) &&
-                        (cropOutOfDate || isDraftQr) && (
+                        (cropOutOfDate || isUnpublished) && (
                           <div className="preview-flags">
                             {cropOutOfDate && (
                               <p className="preview-flag preview-flag-warn" role="status">
                                 Crop changed. Save the photo window in step 2 to update this preview.
                               </p>
                             )}
-                            {isDraftQr && (
+                            {isUnpublished && (
                               <p className="preview-flag preview-flag-draft" role="status">
-                                Draft QR. This card is not published, so the QR is not live yet.
+                                {usesPreviewQr
+                                  ? 'Preview QR. This draft card opens your private preview link.'
+                                  : isDraft
+                                    ? 'No live QR. Create a private preview link in step 4 to test this draft, or publish for the final public QR.'
+                                    : 'Public QR. This page stays offline until you publish again.'}
                               </p>
                             )}
                           </div>
@@ -2150,7 +2986,9 @@ function App() {
                         <figure className="preview-card">
                           <img src={previewUrls.single} alt="Card preview" />
                           <figcaption>
-                            {isDraftQr ? 'Together · one piece · Draft QR' : 'Together · one piece'}
+                            {qrKindLabel
+                              ? `Together · one piece · ${qrKindLabel}`
+                              : 'Together · one piece'}
                           </figcaption>
                         </figure>
                       )}
@@ -2158,7 +2996,9 @@ function App() {
                         <div className="preview-pair">
                           <figure className="preview-card">
                             <img src={previewUrls.front} alt="Front preview" />
-                            <figcaption>{isDraftQr ? 'Front · Draft QR' : 'Front · QR'}</figcaption>
+                            <figcaption>
+                              {qrKindLabel ? `Front · ${qrKindLabel}` : 'Front · QR'}
+                            </figcaption>
                           </figure>
                           <figure className="preview-card">
                             <img src={previewUrls.back} alt="Back preview" />
@@ -2202,7 +3042,30 @@ function App() {
                       <span aria-hidden="true">{quality && quality.level !== 'flat' ? '✓' : '·'}</span>
                       Photo has enough detail
                     </li>
+                    {paywallOn && (
+                      <li
+                        className={
+                          experience.payment.status === 'paid' || passActive ? 'done' : ''
+                        }
+                      >
+                        <span aria-hidden="true">
+                          {experience.payment.status === 'paid' || passActive ? '✓' : '·'}
+                        </span>
+                        Publishing unlocked
+                      </li>
+                    )}
                   </ul>
+
+                  {paywallOn && PASS_UI_ENABLED && passActive && experience.payment.status !== 'paid' && (
+                    <>
+                      <p className="note">
+                        Prepaid pass active{passEndsLabel ? ` until ${passEndsLabel}` : ''}. You can
+                        publish any project while the pass is active. Add another package to extend
+                        it.
+                      </p>
+                      <div className="button-row">{passPackageButtons}</div>
+                    </>
+                  )}
 
                   {quality?.level === 'weak' && (
                     <p className="warning">
@@ -2213,11 +3076,57 @@ function App() {
 
                   {stepError('publish')}
 
+                  {paywallOn && experience.payment.status !== 'paid' && !passActive && (
+                    <div className="paywall">
+                      <p>
+                        <strong>Publishing is locked.</strong>{' '}
+                        {PASS_UI_ENABLED
+                          ? 'Buy a prepaid pass to publish any project for a set time, or pay once for this project forever. Editing and the private preview stay free.'
+                          : 'Pay once for this project forever to publish it. Editing and the private preview stay free.'}
+                      </p>
+                      {PASS_UI_ENABLED && session && session.pass.expiresAt !== null && (
+                        <p className="warning">
+                          Your pass ended on{' '}
+                          {new Date(session.pass.expiresAt).toLocaleDateString()}. Pass-published
+                          projects are offline. Buy a pass again to bring them back online.
+                        </p>
+                      )}
+                      {session?.billing === 'test' && (
+                        <p className="note">Test payment mode is on. No money is charged.</p>
+                      )}
+                      {session?.billing === 'off' && (
+                        <p className="warning">
+                          Payments are not set up on this server yet. Add the Dodo Payments
+                          settings to unlock publishing.
+                        </p>
+                      )}
+                      {PASS_UI_ENABLED && <div className="button-row">{passPackageButtons}</div>}
+                      <div className="button-row">
+                        <button
+                          type="button"
+                          className="primary"
+                          onClick={() => void startCheckout()}
+                          disabled={checkoutBusy || session?.billing === 'off'}
+                        >
+                          {checkoutBusy
+                            ? 'Starting checkout…'
+                            : session?.billing === 'test'
+                              ? 'Pay once (test mode)'
+                              : 'Pay once for this project'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="button-row">
                     <button
                       className="primary"
                       onClick={() => void publish()}
-                      disabled={!canPublish || publishBusy}
+                      disabled={
+                        !canPublish ||
+                        publishBusy ||
+                        (paywallOn && experience.payment.status !== 'paid' && !passActive)
+                      }
                     >
                       {publishBusy
                         ? 'Publishing…'
@@ -2238,6 +3147,18 @@ function App() {
                     )}
                   </div>
 
+                  <PreviewLinkPanel
+                    experience={experience}
+                    ready={previewReady}
+                    copied={copiedPreview}
+                    busy={previewLinkBusy}
+                    onCopy={() => void copyPreviewLink()}
+                    onCreate={() => void createPreviewLink()}
+                    onReplace={() => void replacePreviewLink()}
+                    onRevoke={() => void revokePreviewLink()}
+                    notice={previewLinkNoticeText}
+                  />
+
                   {experience.publicUrl && (
                     <div className="public-link">
                       <span className="label">Public link</span>
@@ -2257,19 +3178,31 @@ function App() {
                           Open
                         </a>
                       </div>
-                      {stepError('copy')}
                     </div>
                   )}
+                  {stepError('copy')}
                   {isDisabled && (
                     <p className="note">
                       This project is disabled. Viewers see “unavailable” until you publish again.
                     </p>
                   )}
-                  <p className="note">
-                    The QR uses the final production URL, so the print files in step 5 use the
-                    published link. A preview link is for testing only. If the URL changes, printed
-                    QR codes stop working.
-                  </p>
+                  {!previewLinkNoticeText &&
+                    (usesPreviewQr ? (
+                      <p className="note">
+                        After you publish, the QR uses the final public link. Download the files
+                        again after you publish.
+                      </p>
+                    ) : isDraft && !experience.slug ? (
+                      <p className="note">
+                        The preview link is off, so the draft QR has no live link. Create a preview
+                        link above or publish for the final public QR.
+                      </p>
+                    ) : (
+                      <p className="note">
+                        The QR uses the public link. If the link changes, old printed QR codes stop
+                        working.
+                      </p>
+                    ))}
                 </section>
 
                 <section
@@ -2282,8 +3215,7 @@ function App() {
                   <div className="panel-head">
                     <h2>Downloads</h2>
                     <p className="muted small">
-                      Print files are made in your browser. The separate QR and still also work in
-                      your own design.
+                      Download the print files for this card and your video below.
                     </p>
                   </div>
 
@@ -2291,11 +3223,13 @@ function App() {
                     <p className="muted">Save the photo window first.</p>
                   ) : (
                     <>
-                      {isDraftQr && !isDisabled && (
+                      {isDraft && (
                         <p className="warning">
-                          {experience.slug
-                            ? 'This project is not published. Viewers see “unavailable” until you publish again in step 4.'
-                            : 'This project is not published yet, so the QR in these files points to a draft placeholder. Publish in step 4 first, then download the print files.'}
+                          {usesPreviewQr
+                            ? 'Draft files are for testing only. Their QR opens your private preview link. If you replace or turn off that link, download these files again. After you publish in step 4, download them again for the final public QR.'
+                            : experience.slug
+                              ? 'This project is not published. The preview link is off, so the QR uses the public link. Viewers see “unavailable” until you publish again in step 4.'
+                              : 'This project is not published yet, and the preview link is off, so these files have no live QR. Create a preview link in step 4, or publish for the final public QR.'}
                         </p>
                       )}
                       {isDisabled && (
@@ -2305,93 +3239,145 @@ function App() {
                         </p>
                       )}
                       {stepError('downloads')}
-                      <div className="download-grid">
-                        <button
-                          className="primary"
-                          onClick={downloadPrintPdf}
-                          disabled={Boolean(downloadBusy)}
-                        >
-                          {downloadBusy === 'pdf' ? 'Making PDF…' : 'Print PDF'}
-                        </button>
-                        <button
-                          className="secondary"
-                          onClick={downloadTestSheet}
-                          disabled={Boolean(downloadBusy)}
-                        >
-                          {downloadBusy === 'test' ? 'Making sheet…' : 'Flip-alignment test sheet'}
-                        </button>
-                        <button
-                          className="secondary"
-                          onClick={downloadStill}
-                          disabled={Boolean(downloadBusy)}
-                        >
-                          {downloadBusy === 'still'
-                            ? 'Making PNG…'
-                            : cardLandscape
-                              ? 'Still PNG (4:3)'
-                              : 'Still PNG (3:4)'}
-                        </button>
-                        <button
-                          className="secondary"
-                          onClick={downloadQrSvg}
-                          disabled={Boolean(downloadBusy)}
-                        >
-                          {downloadBusy === 'qrsvg' ? 'Making SVG…' : 'QR SVG'}
-                        </button>
-                        <button
-                          className="secondary"
-                          onClick={downloadQrPng}
-                          disabled={Boolean(downloadBusy)}
-                        >
-                          {downloadBusy === 'qrpng' ? 'Making PNG…' : 'QR PNG'}
-                        </button>
-                        {experience.layout.mode === 'together' ? (
-                          <button
-                            className="secondary"
-                            onClick={() => downloadCardPng('single')}
-                            disabled={Boolean(downloadBusy)}
-                          >
-                            {downloadBusy === 'card-single' ? 'Making PNG…' : 'Card PNG (300 DPI)'}
-                          </button>
-                        ) : (
-                          <>
+                      <div className="download-primary">
+                        <article className="download-card">
+                          <div className="download-preview download-preview-qr">
+                            {qrPreviewMatrix ? (
+                              <QrPreview matrix={qrPreviewMatrix} />
+                            ) : (
+                              <span className="muted small">No live QR</span>
+                            )}
+                          </div>
+                          <div className="download-card-body">
+                            <h3>QR code</h3>
+                            {qrLive ? (
+                              <>
+                                <p className="muted small">PNG · 300 DPI · front-facing QR</p>
+                                <button
+                                  className="primary"
+                                  onClick={downloadQrPng}
+                                  disabled={Boolean(downloadBusy)}
+                                >
+                                  {downloadBusy === 'qrpng' ? 'Making PNG…' : 'Download QR code'}
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <p className="muted small">The QR needs a live link first.</p>
+                                <button
+                                  className="primary"
+                                  onClick={() => goToStep('publish')}
+                                >
+                                  Go to Publish
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </article>
+                        <article className="download-card">
+                          <div className="download-preview download-preview-still">
+                            {stillPreviewUrl ? (
+                              <img src={stillPreviewUrl} alt="Still image preview" />
+                            ) : (
+                              <span className="muted small">No still yet</span>
+                            )}
+                          </div>
+                          <div className="download-card-body">
+                            <h3>Still image</h3>
+                            <p className="muted small">
+                              PNG · {cardLandscape ? '4:3 landscape' : '3:4 portrait'} photo window
+                            </p>
                             <button
-                              className="secondary"
-                              onClick={() => downloadCardPng('front')}
+                              className="primary"
+                              onClick={downloadStill}
                               disabled={Boolean(downloadBusy)}
                             >
-                              {downloadBusy === 'card-front' ? 'Making PNG…' : 'Front PNG (300 DPI)'}
+                              {downloadBusy === 'still' ? 'Making PNG…' : 'Download still image'}
                             </button>
-                            <button
-                              className="secondary"
-                              onClick={() => downloadCardPng('back')}
-                              disabled={Boolean(downloadBusy)}
-                            >
-                              {downloadBusy === 'card-back' ? 'Making PNG…' : 'Back PNG (300 DPI)'}
-                            </button>
-                          </>
-                        )}
+                          </div>
+                        </article>
                       </div>
+                      <details className="download-more">
+                        <summary>More PNG options</summary>
+                        <div className="download-more-body">
+                          <p className="muted small">
+                            Download the full card as a PNG with the photo, QR, caption, and border.
+                          </p>
+                          {!qrLive && <p className="muted small">Needs a live QR.</p>}
+                          <div className="download-grid">
+                            {experience.layout.mode === 'together' ? (
+                              <button
+                                className="secondary"
+                                onClick={() => downloadCardPng('single')}
+                                disabled={Boolean(downloadBusy) || !qrLive}
+                              >
+                                {downloadBusy === 'card-single'
+                                  ? 'Making PNG…'
+                                  : 'Card PNG (300 DPI)'}
+                              </button>
+                            ) : (
+                              <>
+                                <button
+                                  className="secondary"
+                                  onClick={() => downloadCardPng('front')}
+                                  disabled={Boolean(downloadBusy) || !qrLive}
+                                >
+                                  {downloadBusy === 'card-front'
+                                    ? 'Making PNG…'
+                                    : 'Front PNG (300 DPI)'}
+                                </button>
+                                <button
+                                  className="secondary"
+                                  onClick={() => downloadCardPng('back')}
+                                  disabled={Boolean(downloadBusy) || !qrLive}
+                                >
+                                  {downloadBusy === 'card-back'
+                                    ? 'Making PNG…'
+                                    : 'Back PNG (300 DPI)'}
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </details>
                       <div className="print-instructions">
                         <h3>Print at 100%</h3>
                         <ul>
                           <li>Choose Actual size or 100%. Do not use “Fit to page”.</li>
-                          <li>Print on card stock. Cut on the crop marks.</li>
+                          <li>Print on card stock.</li>
                           <li>
-                            For front and back, print double-sided and flip on the long edge. Use the
-                            alignment test sheet to check the flip.
+                            For front and back, line up the front and back PNGs before you print
+                            double-sided.
                           </li>
                           <li>
                             Print the QR at least 25 mm (about 1 inch) wide. Keep the blank margin
                             around it.
                           </li>
                           <li>
-                            The QR uses the final link. If the link changes, printed codes stop
-                            working.
+                            The QR points to the current card link. If that link changes, old
+                            printed codes stop working.
                           </li>
                         </ul>
                       </div>
                     </>
+                  )}
+                  {videoReady && experience.video.mp4Url && (
+                    <div className="download-video">
+                      <h3>Keep your video</h3>
+                      <p className="muted small">
+                        Save a 720p MP4 copy of your video. It plays in common video players and
+                        stays yours, even if this project is deleted or your pass ends. This is a
+                        separate file, not the browser playback cache.
+                      </p>
+                      <button
+                        className="secondary"
+                        onClick={downloadVideo}
+                        disabled={Boolean(downloadBusy)}
+                      >
+                        {downloadBusy === 'video' ? 'Preparing video…' : 'Download video (MP4)'}
+                      </button>
+                      {stepError('videoDownload')}
+                    </div>
                   )}
                 </section>
 
@@ -2405,11 +3391,38 @@ function App() {
                   <div className="panel-head">
                     <h2>Test on your phone</h2>
                     <p className="muted small">
-                      Open the demo card PDF on a computer screen, or print it at 100%. Open the
-                      demo page on a real phone and point the camera at the photo.
+                      Test your own card with a private preview link before you publish, or try the
+                      demo card.
                     </p>
                   </div>
                   {stepError('test')}
+                  <PreviewLinkPanel
+                    experience={experience}
+                    ready={previewReady}
+                    copied={copiedPreview}
+                    busy={previewLinkBusy}
+                    onCopy={() => void copyPreviewLink()}
+                    onCreate={() => void createPreviewLink()}
+                    onReplace={() => void replacePreviewLink()}
+                    onRevoke={() => void revokePreviewLink()}
+                    notice={previewLinkNoticeText}
+                  />
+                  {stepError('copy')}
+                  {!previewLinkNoticeText &&
+                    (experience.previewUrl ? (
+                      <p className="note">
+                        Open the preview link on your phone or scan the QR on a draft card, then
+                        point the camera at the card on a bright screen or on paper. The preview
+                        shows your saved photo window, even before you publish.
+                      </p>
+                    ) : isDraft ? (
+                      <p className="note">
+                        Create a preview link above to test this draft on a phone, or publish in
+                        step 4 for the final public QR.
+                      </p>
+                    ) : (
+                      <p className="note">Create a preview link above to test on a phone.</p>
+                    ))}
                   <div className="button-row">
                     <a className="button primary" href="/e/demo" target="_blank" rel="noreferrer">
                       Open demo AR page
@@ -2419,14 +3432,13 @@ function App() {
                       onClick={downloadDemoCard}
                       disabled={Boolean(downloadBusy)}
                     >
-                      {downloadBusy === 'demo-card' ? 'Making PDF…' : 'Download demo card'}
+                      {downloadBusy === 'demo-card' ? 'Making PNG…' : 'Download demo card'}
                     </button>
                   </div>
                   <p className="note">
-                    You do not need to print to test. Show the demo card PDF on a bright screen
-                    with no glare. If tracking is weak on the screen, print it at 100% and try
-                    again. For your own card, publish, open your public link on your phone, and
-                    point at the card on screen or on paper.
+                    You do not need to print to test the demo. Show the demo card PNG on a bright
+                    screen with no glare. If tracking is weak on the screen, print it at 100% and
+                    try again.
                   </p>
                 </section>
 

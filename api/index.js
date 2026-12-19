@@ -96,6 +96,69 @@ function getPhotoAspect(id) {
   return isLandscapeCard(id) ? LANDSCAPE_PHOTO_ASPECT : PORTRAIT_PHOTO_ASPECT;
 }
 
+// src/shared/mux-image.ts
+var MUX_IMAGE_BASE = "https://image.mux.com";
+function muxThumbnailUrl(options) {
+  const { playbackId, time, width, imageBaseUrl = MUX_IMAGE_BASE } = options;
+  const url = new URL(`${imageBaseUrl}/${playbackId}/thumbnail.jpg`);
+  url.searchParams.set("time", String(time));
+  url.searchParams.set("width", String(width));
+  url.searchParams.set("fit_mode", "preserve");
+  return url.toString();
+}
+
+// src/shared/pass.ts
+var PASS_DAY_MS = 24 * 60 * 60 * 1000;
+var PASS_PACKAGES = [
+  { key: "1m", label: "1 month", days: 30, priceUsd: 12, pricePhp: 699 },
+  { key: "3m", label: "3 months", days: 90, priceUsd: 30, pricePhp: 1750 },
+  { key: "12m", label: "12 months", days: 365, priceUsd: 96, pricePhp: 5599 }
+];
+function passPackageFor(value) {
+  if (typeof value !== "string")
+    return null;
+  return PASS_PACKAGES.find((pkg) => pkg.key === value) ?? null;
+}
+function passWindows(credits, removals) {
+  const removedByCredit = new Map;
+  for (const removal of removals) {
+    if (!Number.isFinite(removal.days) || removal.days <= 0)
+      continue;
+    removedByCredit.set(removal.creditId, (removedByCredit.get(removal.creditId) ?? 0) + removal.days);
+  }
+  const ordered = [...credits].sort((a, b) => a.grantedAt - b.grantedAt || a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+  const windows = [];
+  let cursor = null;
+  for (const credit of ordered) {
+    const remainingDays = Math.max(0, credit.days - (removedByCredit.get(credit.id) ?? 0));
+    if (remainingDays <= 0)
+      continue;
+    const start = cursor === null ? credit.grantedAt : Math.max(credit.grantedAt, cursor);
+    const end = start + remainingDays * PASS_DAY_MS;
+    windows.push({ credit, start, end, remainingDays });
+    cursor = end;
+  }
+  return windows;
+}
+function passExpiresAt(credits, removals) {
+  const windows = passWindows(credits, removals);
+  return windows.length ? windows[windows.length - 1].end : null;
+}
+function passStateAt(credits, removals, now) {
+  const expiresAt = passExpiresAt(credits, removals);
+  return { active: expiresAt !== null && expiresAt > now, expiresAt };
+}
+function passUnusedDays(credits, removals, creditId, at) {
+  const window = passWindows(credits, removals).find((item) => item.credit.id === creditId);
+  if (!window)
+    return 0;
+  if (at <= window.start)
+    return window.remainingDays;
+  if (at >= window.end)
+    return 0;
+  return (window.end - at) / PASS_DAY_MS;
+}
+
 // src/worker/auth.ts
 var LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 function normalizeOrigin(value) {
@@ -144,13 +207,306 @@ async function currentUser(request, env) {
   return null;
 }
 function appOrigin(request, env) {
-  return normalizeOrigin(env.APP_ORIGIN) || (isLocalPreview(request, env) ? new URL(request.url).origin : null);
+  if (isLocalPreview(request, env))
+    return new URL(request.url).origin;
+  return normalizeOrigin(env.APP_ORIGIN) ?? null;
 }
 function publicBaseUrl(request, env) {
   return appOrigin(request, env) || new URL(request.url).origin;
 }
 function isSameOriginRequest(request, origin) {
   return request.headers.get("origin") === origin;
+}
+
+// src/worker/billing.ts
+var DODO_TEST_API = "https://test.dodopayments.com";
+var DODO_LIVE_API = "https://live.dodopayments.com";
+var SIGNATURE_TOLERANCE_SECONDS = 300;
+var testBilling = {
+  mode: "test",
+  passes: true,
+  async createCheckout() {
+    return { id: `test_pay_${crypto.randomUUID()}`, url: null };
+  },
+  async verifyWebhook() {
+    return { ok: true, event: null };
+  }
+};
+function isRecord(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function sessionIdFrom(data) {
+  return typeof data.checkout_session_id === "string" && data.checkout_session_id ? data.checkout_session_id : null;
+}
+function parseDateMs(value) {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value < 100000000000 ? value * 1000 : value;
+  }
+  if (typeof value !== "string" || !value.trim())
+    return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+function base64ToBytes(value) {
+  try {
+    const binary = atob(value);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0;i < binary.length; i++)
+      bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+function safeEqualBytes(a, b) {
+  if (a.length !== b.length)
+    return false;
+  let diff = 0;
+  for (let i = 0;i < a.length; i++)
+    diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+async function hmacSha256(keyBytes, message) {
+  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
+  return new Uint8Array(signature);
+}
+function webhookKeyBytes(secret) {
+  const trimmed = secret.trim();
+  const encoded = trimmed.startsWith("whsec_") ? trimmed.slice("whsec_".length) : trimmed;
+  if (!encoded)
+    return null;
+  return base64ToBytes(encoded);
+}
+function signatureCandidates(header) {
+  const found = [];
+  for (const part of header.split(" ")) {
+    const index = part.indexOf(",");
+    if (index < 1)
+      continue;
+    if (part.slice(0, index).trim() !== "v1")
+      continue;
+    const bytes = base64ToBytes(part.slice(index + 1).trim());
+    if (bytes)
+      found.push(bytes);
+  }
+  return found;
+}
+var DISPUTE_REVOKE_EVENTS = new Set([
+  "dispute.opened",
+  "dispute.accepted",
+  "dispute.expired",
+  "dispute.lost"
+]);
+var DISPUTE_RESTORE_EVENTS = new Set(["dispute.won", "dispute.cancelled"]);
+function passPaymentEvent(data, metadata, paymentId, eventAt, passProducts) {
+  const pkg = passPackageFor(metadata.pass_package);
+  const ownerId = typeof metadata.owner_sub === "string" && metadata.owner_sub ? metadata.owner_sub : null;
+  if (!pkg || !ownerId)
+    return null;
+  const expectedProductId = passProducts[pkg.key];
+  if (!expectedProductId)
+    return null;
+  const cart = Array.isArray(data.product_cart) ? data.product_cart : [];
+  if (cart.length !== 1)
+    return null;
+  const item = cart[0];
+  if (!isRecord(item) || item.product_id !== expectedProductId || item.quantity !== 1) {
+    return null;
+  }
+  const currency = typeof data.currency === "string" ? data.currency.toUpperCase() : "";
+  const expectedAmount = currency === "USD" ? pkg.priceUsd * 100 : currency === "PHP" ? pkg.pricePhp * 100 : null;
+  if (expectedAmount === null || typeof data.total_amount !== "number" || !Number.isFinite(data.total_amount) || data.total_amount < expectedAmount) {
+    return null;
+  }
+  const sessionId = sessionIdFrom(data);
+  return {
+    kind: "pass_paid",
+    provider: "dodo",
+    ownerId,
+    packageKey: pkg.key,
+    paymentId,
+    sessionId,
+    eventAt
+  };
+}
+function dodoEventFrom(payload, nowMs, passProducts) {
+  if (!isRecord(payload) || typeof payload.type !== "string")
+    return null;
+  const data = payload.data;
+  if (!isRecord(data))
+    return null;
+  const paymentId = typeof data.payment_id === "string" && data.payment_id ? data.payment_id : null;
+  const eventAt = parseDateMs(payload.timestamp) ?? nowMs;
+  const metadata = isRecord(data.metadata) ? data.metadata : {};
+  if (payload.type === "payment.succeeded") {
+    if (!paymentId)
+      return null;
+    if (metadata.pass_package !== undefined) {
+      return passPaymentEvent(data, metadata, paymentId, eventAt, passProducts);
+    }
+    const experienceId = typeof metadata.experience_id === "string" && metadata.experience_id ? metadata.experience_id : null;
+    if (!experienceId)
+      return null;
+    return { kind: "paid", experienceId, paymentId, sessionId: sessionIdFrom(data) };
+  }
+  if (payload.type === "refund.succeeded") {
+    if (!paymentId)
+      return null;
+    if (data.status !== undefined && data.status !== "succeeded")
+      return null;
+    return {
+      kind: "revoked",
+      paymentId,
+      reason: "refund",
+      partial: data.is_partial === true,
+      disputeId: null,
+      eventAt
+    };
+  }
+  if (DISPUTE_REVOKE_EVENTS.has(payload.type)) {
+    if (!paymentId)
+      return null;
+    const disputeId = typeof data.dispute_id === "string" && data.dispute_id ? data.dispute_id : paymentId;
+    return {
+      kind: "revoked",
+      paymentId,
+      reason: "dispute",
+      partial: false,
+      disputeId,
+      eventAt
+    };
+  }
+  if (DISPUTE_RESTORE_EVENTS.has(payload.type)) {
+    if (!paymentId)
+      return null;
+    const disputeId = typeof data.dispute_id === "string" && data.dispute_id ? data.dispute_id : paymentId;
+    return { kind: "restored", paymentId, disputeId, eventAt };
+  }
+  return null;
+}
+function createDodoBilling(options) {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const now = options.now ?? Date.now;
+  const passProducts = {
+    "1m": options.passProductIds?.["1m"]?.trim() || null,
+    "3m": options.passProductIds?.["3m"]?.trim() || null,
+    "12m": options.passProductIds?.["12m"]?.trim() || null
+  };
+  const apiBase = (options.apiBaseUrl?.trim() || (options.apiKey.startsWith("dodo_test_") ? DODO_TEST_API : DODO_LIVE_API)).replace(/\/+$/, "");
+  return {
+    mode: "dodo",
+    passes: Boolean(passProducts["1m"] && passProducts["3m"] && passProducts["12m"]),
+    async createCheckout(input) {
+      const success = new URL("/", input.origin);
+      success.searchParams.set("checkout", "success");
+      const cancel = new URL("/", input.origin);
+      cancel.searchParams.set("checkout", "cancelled");
+      let productId;
+      let metadata;
+      if (input.purpose === "pass") {
+        const pkg = passPackageFor(input.packageKey);
+        const configured = pkg ? passProducts[pkg.key] : null;
+        if (!pkg || !configured) {
+          throw new Error("Dodo Payments pass product is not configured.");
+        }
+        success.searchParams.set("pass", "1");
+        cancel.searchParams.set("pass", "1");
+        productId = configured;
+        metadata = { owner_sub: input.ownerId, pass_package: pkg.key };
+      } else {
+        success.searchParams.set("project", input.experienceId);
+        cancel.searchParams.set("project", input.experienceId);
+        productId = options.productId;
+        metadata = { experience_id: input.experienceId };
+      }
+      const body = {
+        product_cart: [{ product_id: productId, quantity: 1 }],
+        return_url: success.toString(),
+        cancel_url: cancel.toString(),
+        metadata
+      };
+      if (input.ownerEmail)
+        body.customer = { email: input.ownerEmail };
+      const response = await fetchImpl(`${apiBase}/checkouts`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${options.apiKey}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(body)
+      });
+      if (!response.ok) {
+        throw new Error(`Dodo Payments checkout failed with status ${response.status}.`);
+      }
+      const session = await response.json();
+      if (typeof session.session_id !== "string" || typeof session.checkout_url !== "string") {
+        throw new Error("Dodo Payments checkout returned no checkout URL.");
+      }
+      return { id: session.session_id, url: session.checkout_url };
+    },
+    async verifyWebhook(rawBody, headers) {
+      const keyBytes = webhookKeyBytes(options.webhookSecret);
+      if (!keyBytes)
+        return { ok: false, error: "invalid_signature" };
+      if (!headers.id || !headers.timestamp || !headers.signature) {
+        return { ok: false, error: "invalid_signature" };
+      }
+      const signedAt = Number(headers.timestamp);
+      if (!Number.isInteger(signedAt) || Math.abs(Math.floor(now() / 1000) - signedAt) > SIGNATURE_TOLERANCE_SECONDS) {
+        return { ok: false, error: "invalid_signature" };
+      }
+      const expected = await hmacSha256(keyBytes, `${headers.id}.${headers.timestamp}.${rawBody}`);
+      const candidates = signatureCandidates(headers.signature);
+      if (!candidates.some((candidate) => safeEqualBytes(expected, candidate))) {
+        return { ok: false, error: "invalid_signature" };
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
+        return { ok: false, error: "invalid_payload" };
+      }
+      if (!isRecord(parsed))
+        return { ok: false, error: "invalid_payload" };
+      return { ok: true, event: dodoEventFrom(parsed, now(), passProducts) };
+    }
+  };
+}
+function dodoBillingConfigured(env) {
+  return Boolean(env.DODO_API_KEY?.trim() && env.DODO_PRODUCT_ID?.trim() && env.DODO_WEBHOOK_SECRET?.trim());
+}
+function paywallEnabled(env) {
+  return env.PAYWALL_ENABLED?.trim().toLowerCase() === "true";
+}
+function billingMode(request, env) {
+  if (env.BILLING)
+    return env.BILLING.mode;
+  if (dodoBillingConfigured(env))
+    return "dodo";
+  if (isLocalPreview(request, env))
+    return "test";
+  return "off";
+}
+function billingEngineFor(request, env) {
+  if (env.BILLING)
+    return env.BILLING;
+  if (dodoBillingConfigured(env)) {
+    return createDodoBilling({
+      apiKey: env.DODO_API_KEY.trim(),
+      productId: env.DODO_PRODUCT_ID.trim(),
+      passProductIds: {
+        "1m": env.DODO_PASS_1M_PRODUCT_ID?.trim() || null,
+        "3m": env.DODO_PASS_3M_PRODUCT_ID?.trim() || null,
+        "12m": env.DODO_PASS_12M_PRODUCT_ID?.trim() || null
+      },
+      webhookSecret: env.DODO_WEBHOOK_SECRET.trim(),
+      apiBaseUrl: env.DODO_API_BASE_URL
+    });
+  }
+  if (isLocalPreview(request, env))
+    return testBilling;
+  return null;
 }
 
 // src/worker/db.ts
@@ -161,6 +517,7 @@ var schema = [
     title TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'draft',
     slug TEXT UNIQUE,
+    preview_token TEXT,
     video_status TEXT NOT NULL DEFAULT 'none',
     video_error TEXT,
     video_provider TEXT,
@@ -180,14 +537,64 @@ var schema = [
     layout_mode TEXT NOT NULL DEFAULT 'together',
     card_size TEXT NOT NULL DEFAULT '4x6',
     theme TEXT NOT NULL DEFAULT 'cream',
+    border_style TEXT NOT NULL DEFAULT 'none',
+    border_color TEXT NOT NULL DEFAULT 'ink',
     caption TEXT NOT NULL DEFAULT '',
     fit_mode TEXT NOT NULL DEFAULT 'fill',
+    payment_status TEXT NOT NULL DEFAULT 'unpaid',
+    payment_id TEXT,
+    checkout_session_id TEXT,
+    checkout_url TEXT,
+    checkout_started_at DOUBLE PRECISION,
+    revocation_reason TEXT,
+    paid_at DOUBLE PRECISION,
+    suspended_for_billing INTEGER NOT NULL DEFAULT 0,
+    pass_published INTEGER NOT NULL DEFAULT 0,
     created_at DOUBLE PRECISION NOT NULL,
     updated_at DOUBLE PRECISION NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS experiences_owner_updated ON experiences(owner_sub, updated_at DESC, id DESC)`,
   `CREATE INDEX IF NOT EXISTS experiences_mux_upload ON experiences(mux_upload_id)`,
   `CREATE INDEX IF NOT EXISTS experiences_mux_asset ON experiences(mux_asset_id)`,
+  `CREATE TABLE IF NOT EXISTS pass_credits (
+    id TEXT PRIMARY KEY,
+    owner_sub TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    payment_id TEXT NOT NULL,
+    source_key TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    package_key TEXT,
+    dispute_id TEXT,
+    days DOUBLE PRECISION NOT NULL,
+    granted_at DOUBLE PRECISION NOT NULL,
+    created_at DOUBLE PRECISION NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS pass_credits_owner ON pass_credits(owner_sub, granted_at, created_at, id)`,
+  `CREATE INDEX IF NOT EXISTS pass_credits_payment ON pass_credits(payment_id)`,
+  `CREATE TABLE IF NOT EXISTS pass_removals (
+    id TEXT PRIMARY KEY,
+    owner_sub TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    credit_id TEXT NOT NULL,
+    payment_id TEXT NOT NULL,
+    source_key TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    dispute_id TEXT,
+    days DOUBLE PRECISION NOT NULL,
+    removed_at DOUBLE PRECISION NOT NULL,
+    created_at DOUBLE PRECISION NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS pass_removals_owner ON pass_removals(owner_sub, credit_id)`,
+  `CREATE INDEX IF NOT EXISTS pass_removals_payment ON pass_removals(payment_id)`,
+  `CREATE TABLE IF NOT EXISTS pass_checkouts (
+    owner_sub TEXT PRIMARY KEY,
+    provider TEXT NOT NULL DEFAULT 'dodo',
+    package_key TEXT NOT NULL,
+    checkout_session_id TEXT,
+    checkout_url TEXT,
+    checkout_started_at DOUBLE PRECISION,
+    updated_at DOUBLE PRECISION NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS files (
     key TEXT PRIMARY KEY,
     content_type TEXT NOT NULL,
@@ -195,6 +602,38 @@ var schema = [
     updated_at DOUBLE PRECISION NOT NULL
   )`
 ];
+async function ensurePreviewTokenColumn(db) {
+  try {
+    await db.run("ALTER TABLE experiences ADD COLUMN preview_token TEXT");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!/duplicate column|already exists/i.test(message))
+      throw error;
+  }
+}
+async function ensurePaymentColumns(db) {
+  for (const sql of [
+    "ALTER TABLE experiences ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'unpaid'",
+    "ALTER TABLE experiences ADD COLUMN payment_id TEXT",
+    "ALTER TABLE experiences ADD COLUMN checkout_session_id TEXT",
+    "ALTER TABLE experiences ADD COLUMN checkout_url TEXT",
+    "ALTER TABLE experiences ADD COLUMN checkout_started_at DOUBLE PRECISION",
+    "ALTER TABLE experiences ADD COLUMN revocation_reason TEXT",
+    "ALTER TABLE experiences ADD COLUMN paid_at DOUBLE PRECISION",
+    "ALTER TABLE experiences ADD COLUMN suspended_for_billing INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE experiences ADD COLUMN pass_published INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE experiences ADD COLUMN border_style TEXT NOT NULL DEFAULT 'none'",
+    "ALTER TABLE experiences ADD COLUMN border_color TEXT NOT NULL DEFAULT 'ink'"
+  ]) {
+    try {
+      await db.run(sql);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/duplicate column|already exists/i.test(message))
+        throw error;
+    }
+  }
+}
 var ready = new WeakMap;
 function ensureSchema(db) {
   let pending = ready.get(db);
@@ -202,6 +641,10 @@ function ensureSchema(db) {
     pending = (async () => {
       for (const sql of schema)
         await db.run(sql);
+      await ensurePreviewTokenColumn(db);
+      await ensurePaymentColumns(db);
+      await db.run("CREATE UNIQUE INDEX IF NOT EXISTS experiences_preview_token ON experiences(preview_token)");
+      await db.run("UPDATE experiences SET payment_status = 'paid', paid_at = COALESCE(paid_at, updated_at) WHERE slug IS NOT NULL AND payment_status = 'unpaid' AND pass_published = 0 AND suspended_for_billing = 0");
     })().catch((error) => {
       ready.delete(db);
       throw error;
@@ -210,7 +653,7 @@ function ensureSchema(db) {
   }
   return pending;
 }
-var EXPERIENCE_COLUMNS = "id, owner_sub, title, status, slug, video_status, video_error, video_provider, mux_asset_id, mux_upload_id, mux_playback_id, mp4_url, video_duration, video_width, video_height, video_file_name, source_kind, source_time, source_updated_at, target_meta, target_updated_at, layout_mode, card_size, theme, caption, fit_mode, created_at, updated_at";
+var EXPERIENCE_COLUMNS = "id, owner_sub, title, status, slug, preview_token, video_status, video_error, video_provider, mux_asset_id, mux_upload_id, mux_playback_id, mp4_url, video_duration, video_width, video_height, video_file_name, source_kind, source_time, source_updated_at, target_meta, target_updated_at, layout_mode, card_size, theme, border_style, border_color, caption, fit_mode, payment_status, payment_id, checkout_session_id, checkout_url, checkout_started_at, revocation_reason, paid_at, suspended_for_billing, pass_published, created_at, updated_at";
 function parseTargetMeta(raw) {
   if (!raw)
     return null;
@@ -231,6 +674,7 @@ function mapExperience(row, baseUrl) {
     status: row.status,
     slug: row.slug,
     publicUrl: row.status === "published" && row.slug ? `${baseUrl}/e/${row.slug}` : null,
+    previewUrl: row.preview_token ? `${baseUrl}/e/preview/${row.preview_token}` : null,
     video: {
       status: row.video_status,
       error: row.video_error,
@@ -259,8 +703,14 @@ function mapExperience(row, baseUrl) {
       mode: row.layout_mode,
       cardSize: row.card_size,
       theme: row.theme,
+      borderStyle: ["hairline", "double", "dashed"].includes(row.border_style) ? row.border_style : "none",
+      borderColor: ["ink", "forest", "clay", "slate"].includes(row.border_color) ? row.border_color : "ink",
       caption: row.caption,
       fitMode: row.fit_mode
+    },
+    payment: {
+      status: row.payment_status === "paid" ? "paid" : "unpaid",
+      paidAt: row.paid_at
     },
     createdAt: row.created_at,
     updatedAt: row.updated_at
@@ -272,19 +722,163 @@ async function getExperienceRow(db, id, owner) {
 async function getExperienceRowBySlug(db, slug) {
   return db.first(`SELECT ${EXPERIENCE_COLUMNS} FROM experiences WHERE slug = ?`, [slug]);
 }
+async function getExperienceRowByPreviewToken(db, token) {
+  return db.first(`SELECT ${EXPERIENCE_COLUMNS} FROM experiences WHERE preview_token = ?`, [token]);
+}
 async function findExperienceByMuxUpload(db, uploadId) {
   return db.first(`SELECT ${EXPERIENCE_COLUMNS} FROM experiences WHERE mux_upload_id = ?`, [uploadId]);
 }
 async function findExperienceByMuxAsset(db, assetId) {
   return db.first(`SELECT ${EXPERIENCE_COLUMNS} FROM experiences WHERE mux_asset_id = ?`, [assetId]);
 }
+async function getPassCredits(db, owner) {
+  return db.all("SELECT * FROM pass_credits WHERE owner_sub = ? ORDER BY granted_at ASC, created_at ASC, id ASC", [owner]);
+}
+async function getPassCreditsByPayment(db, paymentId) {
+  return db.all("SELECT * FROM pass_credits WHERE payment_id = ? ORDER BY granted_at ASC, created_at ASC, id ASC", [paymentId]);
+}
+async function getPassRemovals(db, owner) {
+  return db.all("SELECT * FROM pass_removals WHERE owner_sub = ? ORDER BY removed_at ASC, id ASC", [owner]);
+}
+async function getPassCheckoutRow(db, owner) {
+  return db.first("SELECT * FROM pass_checkouts WHERE owner_sub = ?", [owner]);
+}
+
+// src/worker/pass.ts
+function creditLikes(rows) {
+  return rows.map((row) => ({
+    id: row.id,
+    days: row.days,
+    grantedAt: row.granted_at,
+    createdAt: row.created_at
+  }));
+}
+function removalLikes(rows) {
+  return rows.map((row) => ({ creditId: row.credit_id, days: row.days }));
+}
+async function readPassState(db, owner, now) {
+  const [credits, removals] = await Promise.all([
+    getPassCredits(db, owner),
+    getPassRemovals(db, owner)
+  ]);
+  return passStateAt(creditLikes(credits), removalLikes(removals), now);
+}
+async function applyPassPurchase(db, event) {
+  const pkg = passPackageFor(event.packageKey);
+  if (!pkg)
+    return null;
+  const sourceKey = `purchase:${event.provider}:${event.paymentId}`;
+  await db.run(`INSERT INTO pass_credits
+       (id, owner_sub, provider, payment_id, source_key, kind, package_key, dispute_id,
+        days, granted_at, created_at)
+     VALUES (?, ?, ?, ?, ?, 'purchase', ?, NULL, ?, ?, ?)
+     ON CONFLICT (source_key) DO NOTHING`, [
+    crypto.randomUUID(),
+    event.ownerId,
+    event.provider,
+    event.paymentId,
+    sourceKey,
+    pkg.key,
+    pkg.days,
+    event.eventAt,
+    event.now
+  ]);
+  const stored = await db.first("SELECT owner_sub FROM pass_credits WHERE source_key = ?", [sourceKey]);
+  const owner = stored?.owner_sub ?? event.ownerId;
+  if (event.sessionId) {
+    await db.run(`UPDATE pass_checkouts
+       SET checkout_session_id = NULL, checkout_url = NULL, checkout_started_at = NULL,
+           updated_at = ?
+       WHERE owner_sub = ? AND checkout_session_id = ?`, [event.now, owner, event.sessionId]);
+  }
+  return { owner, state: await readPassState(db, owner, event.now) };
+}
+async function removePassUnusedDays(db, kind, paymentId, disputeId, eventAt, now) {
+  const paymentCredits = await getPassCreditsByPayment(db, paymentId);
+  if (!paymentCredits.length)
+    return null;
+  const owner = paymentCredits[0].owner_sub;
+  const [credits, removals] = await Promise.all([
+    getPassCredits(db, owner),
+    getPassRemovals(db, owner)
+  ]);
+  const creditLedger = creditLikes(credits);
+  const removalLedger = removalLikes(removals);
+  for (const credit of paymentCredits) {
+    if (credit.owner_sub !== owner)
+      continue;
+    const unusedDays = passUnusedDays(creditLedger, removalLedger, credit.id, eventAt);
+    const sourceKey = kind === "refund" ? `refund:${credit.provider}:${paymentId}:${credit.id}` : `dispute:${credit.provider}:${disputeId}:${credit.id}`;
+    await db.run(`INSERT INTO pass_removals
+         (id, owner_sub, provider, credit_id, payment_id, source_key, kind, dispute_id,
+          days, removed_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (source_key) DO NOTHING`, [
+      crypto.randomUUID(),
+      owner,
+      credit.provider,
+      credit.id,
+      paymentId,
+      sourceKey,
+      kind,
+      kind === "dispute" ? disputeId : null,
+      unusedDays,
+      eventAt,
+      now
+    ]);
+  }
+  return { owner, state: await readPassState(db, owner, now) };
+}
+function applyPassRefund(db, paymentId, eventAt, now) {
+  return removePassUnusedDays(db, "refund", paymentId, null, eventAt, now);
+}
+function applyPassDisputeRemoval(db, paymentId, disputeId, eventAt, now) {
+  return removePassUnusedDays(db, "dispute", paymentId, disputeId, eventAt, now);
+}
+async function applyPassDisputeRestore(db, paymentId, disputeId, eventAt, now) {
+  const paymentCredits = await getPassCreditsByPayment(db, paymentId);
+  if (!paymentCredits.length)
+    return null;
+  const owner = paymentCredits[0].owner_sub;
+  const removals = await getPassRemovals(db, owner);
+  if (removals.some((row) => row.payment_id === paymentId && row.kind === "refund")) {
+    return { owner, state: await readPassState(db, owner, now) };
+  }
+  const removedDays = removals.filter((row) => row.payment_id === paymentId && row.kind === "dispute" && row.dispute_id === disputeId).reduce((sum, row) => sum + row.days, 0);
+  if (removedDays > 0) {
+    const credit = paymentCredits[0];
+    await db.run(`INSERT INTO pass_credits
+         (id, owner_sub, provider, payment_id, source_key, kind, package_key, dispute_id,
+          days, granted_at, created_at)
+       VALUES (?, ?, ?, ?, ?, 'restore', NULL, ?, ?, ?, ?)
+       ON CONFLICT (source_key) DO NOTHING`, [
+      crypto.randomUUID(),
+      owner,
+      credit.provider,
+      paymentId,
+      `restore:${credit.provider}:${disputeId}`,
+      disputeId,
+      removedDays,
+      eventAt,
+      now
+    ]);
+  }
+  return { owner, state: await readPassState(db, owner, now) };
+}
 
 // src/worker/mux.ts
 var MAX_VIDEO_SECONDS = 180;
 var MIN_VIDEO_SHORT_SIDE = 720;
-var MUX_IMAGE_BASE = "https://image.mux.com";
 var MUX_API_BASE = "https://api.mux.com";
 var MUX_STREAM_BASE = "https://stream.mux.com";
+
+class MuxApiError extends Error {
+  status;
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
 function muxConfigured(env) {
   return Boolean(env.MUX_TOKEN_ID && env.MUX_TOKEN_SECRET);
 }
@@ -304,7 +898,7 @@ async function muxRequest(env, path, init = {}) {
   const body = await response.json().catch(() => null);
   if (!response.ok) {
     const message = body?.error?.messages?.join(" ") || `Mux returned ${response.status}.`;
-    throw new Error(message);
+    throw new MuxApiError(message, response.status);
   }
   return body?.data;
 }
@@ -330,14 +924,77 @@ async function getMuxUpload(env, uploadId) {
 async function getMuxAsset(env, assetId) {
   return muxRequest(env, `/video/v1/assets/${encodeURIComponent(assetId)}`);
 }
+function isNotFound(error) {
+  return error instanceof MuxApiError && error.status === 404;
+}
 async function deleteMuxAsset(env, assetId) {
   if (!muxConfigured(env))
-    return;
+    throw new Error("Mux is not configured.");
   try {
     await muxRequest(env, `/video/v1/assets/${encodeURIComponent(assetId)}`, {
       method: "DELETE"
     });
-  } catch {}
+  } catch (error) {
+    if (isNotFound(error))
+      return;
+    throw error;
+  }
+}
+var FINISHED_UPLOAD_STATES = ["errored", "cancelled", "timed_out"];
+async function settleUpload(env, upload) {
+  if (upload.asset_id) {
+    await deleteMuxAsset(env, upload.asset_id);
+    return true;
+  }
+  return FINISHED_UPLOAD_STATES.includes(upload.status ?? "");
+}
+async function deleteMuxVideo(env, video) {
+  const { assetId, uploadId } = video;
+  if (assetId) {
+    await deleteMuxAsset(env, assetId);
+    return;
+  }
+  if (!uploadId)
+    return;
+  let upload;
+  try {
+    upload = await getMuxUpload(env, uploadId);
+  } catch (error) {
+    if (isNotFound(error))
+      return;
+    throw error;
+  }
+  if (await settleUpload(env, upload))
+    return;
+  if (upload.status !== "waiting") {
+    throw new Error("Mux did not report a finished upload state.");
+  }
+  let cancelError = null;
+  try {
+    await muxRequest(env, `/video/v1/uploads/${encodeURIComponent(uploadId)}/cancel`, {
+      method: "PUT"
+    });
+  } catch (error) {
+    if (!isNotFound(error))
+      cancelError = error;
+  }
+  let after = null;
+  try {
+    after = await getMuxUpload(env, uploadId);
+  } catch (error) {
+    if (!isNotFound(error))
+      throw error;
+  }
+  if (!after)
+    return;
+  if (await settleUpload(env, after))
+    return;
+  if (after.status === "asset_created") {
+    throw new Error("Could not find the Mux asset for this upload.");
+  }
+  if (cancelError)
+    throw cancelError;
+  throw new Error("Mux did not cancel the upload.");
 }
 function pickMp4Url(asset, playbackId, streamBase) {
   if (!playbackId)
@@ -397,7 +1054,11 @@ async function syncExperienceVideo(env, db, experienceId) {
   }
   const duration = Number(asset.duration || 0);
   if (duration > MAX_VIDEO_SECONDS) {
-    await deleteMuxAsset(env, assetId);
+    try {
+      await deleteMuxAsset(env, assetId);
+    } catch {
+      return row;
+    }
     await db.run(`UPDATE experiences
        SET video_status = 'rejected', video_error = ?, mux_asset_id = NULL,
            mux_playback_id = NULL, mp4_url = NULL, video_duration = ?,
@@ -467,6 +1128,11 @@ var MAX_IMAGE_BYTES = 3 * 1024 * 1024;
 var MAX_TARGET_BYTES = 1.5 * 1024 * 1024;
 var MAX_REQUEST_BYTES = 4.5 * 1024 * 1024;
 var SLUG_ALPHABET = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+var CHECKOUT_SESSION_TTL_MS = 23 * 60 * 60 * 1000;
+var CHECKOUT_CLAIM_TTL_MS = 60 * 1000;
+var CHECKOUT_CLAIM_PREFIX = "claim:";
+var CHECKOUT_WAIT_ATTEMPTS = 20;
+var CHECKOUT_WAIT_MS = 100;
 function decodeJpegDataUrl(value, maxBytes) {
   if (typeof value !== "string" || !value.startsWith("data:image/jpeg;base64,"))
     return null;
@@ -505,6 +1171,19 @@ async function uniqueSlug(db) {
   }
   throw new Error("Could not create a unique link.");
 }
+function randomToken(length) {
+  const bytes = crypto.getRandomValues(new Uint8Array(length));
+  return [...bytes].map((b) => SLUG_ALPHABET[b % SLUG_ALPHABET.length]).join("");
+}
+async function uniquePreviewToken(db) {
+  for (let attempt = 0;attempt < 8; attempt++) {
+    const token = randomToken(16);
+    const existing = await db.first("SELECT id FROM experiences WHERE preview_token = ?", [token]);
+    if (!existing)
+      return token;
+  }
+  throw new Error("Could not create a private preview link.");
+}
 function sourceKey(id) {
   return `experiences/${id}/source.jpg`;
 }
@@ -514,7 +1193,119 @@ function targetKey(id) {
 function experienceFor(c, row) {
   return mapExperience(row, publicBaseUrl(c.req.raw, c.env));
 }
-function buildTargetJson(row, meta, baseUrl) {
+async function markExperiencePaid(db, experienceId, paymentId, sessionId) {
+  const now = Date.now();
+  await db.run(`UPDATE experiences
+     SET payment_status = 'paid',
+         payment_id = ?,
+         checkout_session_id = COALESCE(?, checkout_session_id),
+         checkout_url = NULL,
+         checkout_started_at = NULL,
+         revocation_reason = NULL,
+         paid_at = COALESCE(paid_at, ?),
+         suspended_for_billing = 0,
+         pass_published = 0,
+         updated_at = ?
+     WHERE id = ?
+       AND payment_status = 'unpaid'
+       AND (revocation_reason IS NULL OR payment_id IS DISTINCT FROM ?)`, [paymentId, sessionId, now, now, experienceId, paymentId]);
+}
+async function revokeExperiencePayment(db, paymentId, reason) {
+  const now = Date.now();
+  const guard = reason === "dispute" ? "payment_status = 'paid'" : "(payment_status = 'paid' OR revocation_reason IS DISTINCT FROM 'refund')";
+  await db.run(`UPDATE experiences
+     SET payment_status = 'unpaid',
+         revocation_reason = ?,
+         paid_at = NULL,
+         checkout_session_id = NULL,
+         checkout_url = NULL,
+         checkout_started_at = NULL,
+         status = CASE WHEN status = 'published' THEN 'disabled' ELSE status END,
+         updated_at = ?
+     WHERE payment_id = ? AND ${guard}`, [reason, now, paymentId]);
+}
+async function restoreExperiencePayment(db, paymentId) {
+  const now = Date.now();
+  await db.run(`UPDATE experiences
+     SET payment_status = 'paid',
+         revocation_reason = NULL,
+         paid_at = ?,
+         updated_at = ?
+     WHERE payment_id = ? AND payment_status = 'unpaid' AND revocation_reason = 'dispute'`, [now, now, paymentId]);
+}
+async function ownerPassActive(db, ownerSub, now) {
+  return (await readPassState(db, ownerSub, now)).active;
+}
+async function publicAccessAllowed(db, row, now, paywall = true) {
+  if (!paywall)
+    return true;
+  if (row.payment_status === "paid")
+    return true;
+  if (await ownerPassActive(db, row.owner_sub, now))
+    return true;
+  await suspendOwnerProjects(db, row.owner_sub, now);
+  return false;
+}
+async function suspendOwnerProjects(db, ownerSub, now) {
+  await db.run(`UPDATE experiences
+     SET status = 'disabled', suspended_for_billing = 1, updated_at = ?
+     WHERE owner_sub = ? AND status = 'published' AND payment_status <> 'paid'`, [now, ownerSub]);
+}
+async function restoreSuspendedProjects(db, ownerSub, now) {
+  await db.run(`UPDATE experiences
+     SET status = 'published', suspended_for_billing = 0, updated_at = ?
+     WHERE owner_sub = ? AND suspended_for_billing = 1 AND status = 'disabled'
+       AND payment_status <> 'paid'`, [now, ownerSub]);
+  await db.run(`UPDATE experiences SET suspended_for_billing = 0
+     WHERE owner_sub = ? AND suspended_for_billing = 1 AND payment_status = 'paid'`, [ownerSub]);
+}
+async function ownerPassState(db, ownerSub, now, paywall = true) {
+  const state = await readPassState(db, ownerSub, now);
+  if (!paywall || state.active)
+    await restoreSuspendedProjects(db, ownerSub, now);
+  else
+    await suspendOwnerProjects(db, ownerSub, now);
+  return state;
+}
+async function syncPassEffect(db, effect, now) {
+  if (effect.state.active)
+    await restoreSuspendedProjects(db, effect.owner, now);
+  else
+    await suspendOwnerProjects(db, effect.owner, now);
+}
+async function applyBillingEvent(db, event, paywall = true) {
+  const now = Date.now();
+  const syncEffect = async (effect) => {
+    if (effect && paywall)
+      await syncPassEffect(db, effect, now);
+  };
+  if (event.kind === "paid") {
+    await markExperiencePaid(db, event.experienceId, event.paymentId, event.sessionId);
+    return;
+  }
+  if (event.kind === "pass_paid") {
+    await syncEffect(await applyPassPurchase(db, {
+      provider: event.provider,
+      ownerId: event.ownerId,
+      packageKey: event.packageKey,
+      paymentId: event.paymentId,
+      sessionId: event.sessionId,
+      eventAt: event.eventAt,
+      now
+    }));
+    return;
+  }
+  if (event.kind === "revoked") {
+    if (!(event.reason === "refund" && event.partial)) {
+      await revokeExperiencePayment(db, event.paymentId, event.reason);
+    }
+    await syncEffect(event.reason === "refund" ? await applyPassRefund(db, event.paymentId, event.eventAt, now) : await applyPassDisputeRemoval(db, event.paymentId, event.disputeId ?? event.paymentId, event.eventAt, now));
+    return;
+  }
+  await restoreExperiencePayment(db, event.paymentId);
+  await syncEffect(await applyPassDisputeRestore(db, event.paymentId, event.disputeId, event.eventAt, now));
+}
+function buildTargetJson(row, meta, baseUrl, targetImagePath = `${baseUrl}/api/public/experiences/${row.slug}/target.jpg`) {
   const crop = meta.crop;
   return {
     type: "PLANAR",
@@ -527,7 +1318,7 @@ function buildTargetJson(row, meta, baseUrl) {
       originalWidth: crop.originalWidth,
       originalHeight: crop.originalHeight
     },
-    imagePath: `${baseUrl}/api/public/experiences/${row.slug}/target.jpg`,
+    imagePath: targetImagePath,
     metadata: null,
     name: `stillplay-${row.id}`,
     resources: {
@@ -540,7 +1331,20 @@ function buildTargetJson(row, meta, baseUrl) {
     updated: row.target_updated_at || row.updated_at
   };
 }
-function isRecord(value) {
+function publicExperienceFor(row, meta, slug, baseUrl, targetImagePath) {
+  return {
+    slug,
+    title: row.title,
+    caption: row.caption,
+    mp4Url: row.mp4_url || "",
+    videoWidth: row.video_width,
+    videoHeight: row.video_height,
+    fitMode: row.fit_mode,
+    theme: "white",
+    target: buildTargetJson(row, meta, baseUrl, targetImagePath)
+  };
+}
+function isRecord2(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 function createApp(authenticate = currentUser) {
@@ -584,15 +1388,26 @@ function createApp(authenticate = currentUser) {
       mode: sessionMode(c.req.raw, c.env)
     });
   });
-  app.get("/api/session", async (c) => c.json({
-    user: await authenticate(c.req.raw, c.env),
-    mode: sessionMode(c.req.raw, c.env),
-    database: Boolean(c.env.DB),
-    storage: Boolean(c.env.FILES),
-    mux: muxConfigured(c.env),
-    publicBaseUrl: publicBaseUrl(c.req.raw, c.env),
-    imageBaseUrl: MUX_IMAGE_BASE
-  }));
+  app.get("/api/session", async (c) => {
+    const user = await authenticate(c.req.raw, c.env);
+    let pass = { active: false, expiresAt: null };
+    if (user && c.env.DB) {
+      await ensureSchema(c.env.DB);
+      pass = await ownerPassState(c.env.DB, user.id, Date.now(), paywallEnabled(c.env));
+    }
+    return c.json({
+      user,
+      mode: sessionMode(c.req.raw, c.env),
+      database: Boolean(c.env.DB),
+      storage: Boolean(c.env.FILES),
+      mux: muxConfigured(c.env),
+      billing: billingMode(c.req.raw, c.env),
+      paywall: paywallEnabled(c.env),
+      pass,
+      publicBaseUrl: publicBaseUrl(c.req.raw, c.env),
+      imageBaseUrl: MUX_IMAGE_BASE
+    });
+  });
   const serveAr = async (c) => {
     if (!c.env.ASSETS)
       return c.text("AR page not found.", 404);
@@ -616,6 +1431,8 @@ function createApp(authenticate = currentUser) {
     headers.set("Cache-Control", "no-cache");
     return new Response(response.body, { status: response.status, headers });
   };
+  app.get("/e/preview/:token", serveAr);
+  app.get("/e/preview/:token/", serveAr);
   app.get("/e/:slug", serveAr);
   app.get("/e/:slug/", serveAr);
   app.get("/api/public/experiences/:slug", async (c) => {
@@ -631,22 +1448,15 @@ function createApp(authenticate = currentUser) {
     if (!row || row.status !== "published" || !row.slug) {
       return c.json({ error: "This experience is unavailable." }, 404);
     }
+    if (!await publicAccessAllowed(c.env.DB, row, Date.now(), paywallEnabled(c.env))) {
+      return c.json({ error: "This experience is unavailable." }, 404);
+    }
     const meta = parseTargetMeta(row.target_meta);
     if (!meta || !row.mp4_url) {
       return c.json({ error: "This experience is unavailable." }, 404);
     }
     const base = publicBaseUrl(c.req.raw, c.env);
-    const experience = {
-      slug: row.slug,
-      title: row.title,
-      caption: row.caption,
-      mp4Url: row.mp4_url,
-      videoWidth: row.video_width,
-      videoHeight: row.video_height,
-      fitMode: row.fit_mode,
-      theme: row.theme,
-      target: buildTargetJson(row, meta, base)
-    };
+    const experience = publicExperienceFor(row, meta, row.slug, base, `${base}/api/public/experiences/${row.slug}/target.jpg`);
     c.header("Cache-Control", "public, max-age=30");
     return c.json({ experience });
   });
@@ -659,6 +1469,9 @@ function createApp(authenticate = currentUser) {
     if (!row || row.status !== "published" || !row.target_meta) {
       return c.json({ error: "Not found." }, 404);
     }
+    if (!await publicAccessAllowed(c.env.DB, row, Date.now(), paywallEnabled(c.env))) {
+      return c.json({ error: "Not found." }, 404);
+    }
     const file = await c.env.FILES.get(targetKey(row.id));
     if (!file)
       return c.json({ error: "Not found." }, 404);
@@ -666,6 +1479,39 @@ function createApp(authenticate = currentUser) {
       headers: {
         "Content-Type": file.contentType,
         "Cache-Control": "public, max-age=60",
+        "Access-Control-Allow-Origin": "*"
+      }
+    });
+  });
+  app.get("/api/public/preview/:token", async (c) => {
+    if (!c.env.DB)
+      return c.json({ error: "This experience is unavailable." }, 404);
+    await ensureSchema(c.env.DB);
+    const token = c.req.param("token");
+    const row = await getExperienceRowByPreviewToken(c.env.DB, token);
+    const meta = row ? parseTargetMeta(row.target_meta) : null;
+    if (!row || !meta || !row.mp4_url) {
+      return c.json({ error: "This experience is unavailable." }, 404);
+    }
+    const base = publicBaseUrl(c.req.raw, c.env);
+    const experience = publicExperienceFor(row, meta, row.slug ?? "preview", base, `${base}/api/public/preview/${token}/target.jpg`);
+    c.header("Cache-Control", "private, no-store");
+    return c.json({ experience });
+  });
+  app.get("/api/public/preview/:token/target.jpg", async (c) => {
+    if (!c.env.DB || !c.env.FILES)
+      return c.json({ error: "Not found." }, 404);
+    await ensureSchema(c.env.DB);
+    const row = await getExperienceRowByPreviewToken(c.env.DB, c.req.param("token"));
+    if (!row || !row.target_meta)
+      return c.json({ error: "Not found." }, 404);
+    const file = await c.env.FILES.get(targetKey(row.id));
+    if (!file)
+      return c.json({ error: "Not found." }, 404);
+    return new Response(file.bytes, {
+      headers: {
+        "Content-Type": file.contentType,
+        "Cache-Control": "private, no-store",
         "Access-Control-Allow-Origin": "*"
       }
     });
@@ -703,6 +1549,28 @@ function createApp(authenticate = currentUser) {
       await syncExperienceVideo(c.env, c.env.DB, row.id);
     return c.json({ ok: true });
   });
+  app.post("/api/webhooks/dodo", async (c) => {
+    if (!c.env.DB)
+      return c.json({ error: "Webhook is not configured." }, 503);
+    const billing = billingEngineFor(c.req.raw, c.env);
+    if (!billing || billing.mode === "test") {
+      return c.json({ error: "Webhook is not configured." }, 503);
+    }
+    const rawBody = await c.req.text();
+    const result = await billing.verifyWebhook(rawBody, {
+      id: c.req.header("webhook-id") ?? null,
+      timestamp: c.req.header("webhook-timestamp") ?? null,
+      signature: c.req.header("webhook-signature") ?? null
+    });
+    if (!result.ok) {
+      return result.error === "invalid_payload" ? c.json({ error: "Invalid payload." }, 400) : c.json({ error: "Invalid signature." }, 401);
+    }
+    if (result.event) {
+      await ensureSchema(c.env.DB);
+      await applyBillingEvent(c.env.DB, result.event, paywallEnabled(c.env));
+    }
+    return c.json({ received: true });
+  });
   const ownerMiddleware = async (c, next) => {
     const user = await authenticate(c.req.raw, c.env);
     if (!user)
@@ -724,6 +1592,8 @@ function createApp(authenticate = currentUser) {
   };
   app.use("/api/experiences", ownerMiddleware);
   app.use("/api/experiences/*", ownerMiddleware);
+  app.use("/api/billing", ownerMiddleware);
+  app.use("/api/billing/*", ownerMiddleware);
   const limitMiddleware = bodyLimit({
     maxSize: MAX_REQUEST_BYTES,
     onError: (c) => c.json({ error: "Request is too large." }, 413)
@@ -736,15 +1606,16 @@ function createApp(authenticate = currentUser) {
   });
   app.post("/api/experiences", async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    if (!isRecord(body))
+    if (!isRecord2(body))
       return c.json({ error: "Invalid request." }, 400);
     if (body.title !== undefined && (typeof body.title !== "string" || body.title.trim().length > 80)) {
       return c.json({ error: "Title must be 80 characters or fewer." }, 400);
     }
     const title = typeof body.title === "string" && body.title.trim() ? body.title.trim() : "Untitled project";
     const id = crypto.randomUUID();
+    const previewToken = await uniquePreviewToken(c.get("db"));
     const now = Date.now();
-    await c.get("db").run(`INSERT INTO experiences (id, owner_sub, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`, [id, c.get("user").id, title, now, now]);
+    await c.get("db").run(`INSERT INTO experiences (id, owner_sub, title, preview_token, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`, [id, c.get("user").id, title, previewToken, now, now]);
     const row = await getExperienceRow(c.get("db"), id, c.get("user").id);
     return c.json({ experience: experienceFor(c, row) }, 201);
   });
@@ -757,9 +1628,18 @@ function createApp(authenticate = currentUser) {
     if (!existing)
       return c.json({ error: "Project not found." }, 404);
     const body = await c.req.json().catch(() => null);
-    if (!isRecord(body))
+    if (!isRecord2(body))
       return c.json({ error: "Invalid request." }, 400);
-    const allowed = ["title", "mode", "cardSize", "theme", "caption", "fitMode"];
+    const allowed = [
+      "title",
+      "mode",
+      "cardSize",
+      "theme",
+      "borderStyle",
+      "borderColor",
+      "caption",
+      "fitMode"
+    ];
     if (Object.keys(body).some((key) => !allowed.includes(key))) {
       return c.json({ error: "Unknown field." }, 400);
     }
@@ -793,6 +1673,20 @@ function createApp(authenticate = currentUser) {
       sets.push("theme = ?");
       values.push(body.theme);
     }
+    if ("borderStyle" in body) {
+      if (!["none", "hairline", "double", "dashed"].includes(body.borderStyle)) {
+        return c.json({ error: "Invalid border style." }, 400);
+      }
+      sets.push("border_style = ?");
+      values.push(body.borderStyle);
+    }
+    if ("borderColor" in body) {
+      if (!["ink", "forest", "clay", "slate"].includes(body.borderColor)) {
+        return c.json({ error: "Invalid border color." }, 400);
+      }
+      sets.push("border_color = ?");
+      values.push(body.borderColor);
+    }
     if ("caption" in body) {
       if (typeof body.caption !== "string" || body.caption.trim().length > 60) {
         return c.json({ error: "Caption must be 60 characters or fewer." }, 400);
@@ -821,6 +1715,243 @@ function createApp(authenticate = currentUser) {
       await c.get("files").delete(targetKey(row.id));
     return row ? c.json({ experience: experienceFor(c, row) }) : c.json({ error: "Project not found." }, 404);
   });
+  app.post("/api/experiences/:id/preview-link", async (c) => {
+    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
+    if (!row)
+      return c.json({ error: "Project not found." }, 404);
+    const body = await c.req.json().catch(() => ({}));
+    const renew = isRecord2(body) && body.renew === true;
+    if (row.preview_token && !renew)
+      return c.json({ experience: experienceFor(c, row) });
+    const token = await uniquePreviewToken(c.get("db"));
+    await c.get("db").run("UPDATE experiences SET preview_token = ? WHERE id = ?", [token, row.id]);
+    const updated = await getExperienceRow(c.get("db"), row.id, c.get("user").id);
+    return c.json({ experience: experienceFor(c, updated) });
+  });
+  app.delete("/api/experiences/:id/preview-link", async (c) => {
+    const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
+    if (!row)
+      return c.json({ error: "Project not found." }, 404);
+    if (row.preview_token) {
+      await c.get("db").run("UPDATE experiences SET preview_token = NULL WHERE id = ?", [row.id]);
+    }
+    const updated = await getExperienceRow(c.get("db"), row.id, c.get("user").id);
+    return c.json({ experience: experienceFor(c, updated) });
+  });
+  app.post("/api/experiences/:id/checkout", async (c) => {
+    const db = c.get("db");
+    const userId = c.get("user").id;
+    let row = await getExperienceRow(db, c.req.param("id"), userId);
+    if (!row)
+      return c.json({ error: "Project not found." }, 404);
+    const paidResponse = (current) => c.json({ paid: true, checkoutUrl: null, experience: experienceFor(c, current) });
+    const pendingUrl = (current, now) => current.payment_status !== "paid" && current.checkout_url && current.checkout_session_id && !current.checkout_session_id.startsWith(CHECKOUT_CLAIM_PREFIX) && current.checkout_started_at !== null && now - current.checkout_started_at < CHECKOUT_SESSION_TTL_MS ? current.checkout_url : null;
+    if (row.payment_status === "paid")
+      return paidResponse(row);
+    const existingUrl = pendingUrl(row, Date.now());
+    if (existingUrl)
+      return c.json({ paid: false, checkoutUrl: existingUrl });
+    const billing = billingEngineFor(c.req.raw, c.env);
+    if (!billing)
+      return c.json({ error: "Payments are not set up yet." }, 503);
+    const origin = appOrigin(c.req.raw, c.env);
+    if (!origin)
+      return c.json({ error: "App origin is not configured." }, 503);
+    for (let attempt = 0;attempt < CHECKOUT_WAIT_ATTEMPTS; attempt++) {
+      const now = Date.now();
+      if (row.payment_status === "paid")
+        return paidResponse(row);
+      const reusable = pendingUrl(row, now);
+      if (reusable)
+        return c.json({ paid: false, checkoutUrl: reusable });
+      const claimId = `${CHECKOUT_CLAIM_PREFIX}${crypto.randomUUID()}`;
+      await db.run(`UPDATE experiences
+         SET checkout_session_id = ?, checkout_url = NULL, checkout_started_at = ?
+         WHERE id = ? AND owner_sub = ? AND payment_status = 'unpaid'
+           AND (
+             checkout_session_id IS NULL
+             OR checkout_started_at IS NULL
+             OR checkout_started_at <= ?
+             OR (checkout_session_id LIKE 'claim:%' AND checkout_started_at <= ?)
+           )`, [
+        claimId,
+        now,
+        row.id,
+        userId,
+        now - CHECKOUT_SESSION_TTL_MS,
+        now - CHECKOUT_CLAIM_TTL_MS
+      ]);
+      const claimed = await getExperienceRow(db, row.id, userId);
+      if (!claimed)
+        return c.json({ error: "Project not found." }, 404);
+      row = claimed;
+      if (row.payment_status === "paid")
+        return paidResponse(row);
+      if (row.checkout_session_id !== claimId) {
+        await new Promise((resolve) => setTimeout(resolve, CHECKOUT_WAIT_MS));
+        const refreshed = await getExperienceRow(db, row.id, userId);
+        if (!refreshed)
+          return c.json({ error: "Project not found." }, 404);
+        row = refreshed;
+        continue;
+      }
+      let checkout;
+      try {
+        checkout = await billing.createCheckout({
+          purpose: "project",
+          experienceId: row.id,
+          ownerEmail: c.get("user").email,
+          origin
+        });
+      } catch (error) {
+        console.error("Checkout failed", error instanceof Error ? error.message : error);
+        await db.run(`UPDATE experiences
+           SET checkout_session_id = NULL, checkout_url = NULL, checkout_started_at = NULL
+           WHERE id = ? AND checkout_session_id = ? AND payment_status = 'unpaid'`, [row.id, claimId]);
+        return c.json({ error: "Could not start checkout. Please try again." }, 502);
+      }
+      if (!checkout.url) {
+        await markExperiencePaid(db, row.id, checkout.id, checkout.id);
+        const updated = await getExperienceRow(db, row.id, userId);
+        return c.json({ paid: true, checkoutUrl: null, experience: experienceFor(c, updated) });
+      }
+      await db.run(`UPDATE experiences
+         SET checkout_session_id = ?, checkout_url = ?, checkout_started_at = ?
+         WHERE id = ? AND checkout_session_id = ? AND payment_status = 'unpaid'`, [checkout.id, checkout.url, Date.now(), row.id, claimId]);
+      const saved = await getExperienceRow(db, row.id, userId);
+      if (!saved)
+        return c.json({ error: "Project not found." }, 404);
+      if (saved.payment_status === "paid")
+        return paidResponse(saved);
+      return c.json({ paid: false, checkoutUrl: saved.checkout_url ?? checkout.url });
+    }
+    return c.json({ error: "Checkout is already starting. Please try again." }, 409);
+  });
+  app.post("/api/billing/pass/checkout", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (!isRecord2(body))
+      return c.json({ error: "Choose a pass package." }, 400);
+    const pkg = passPackageFor(body.package);
+    if (!pkg)
+      return c.json({ error: "Choose a pass package." }, 400);
+    const billing = billingEngineFor(c.req.raw, c.env);
+    if (!billing)
+      return c.json({ error: "Payments are not set up yet." }, 503);
+    if (!billing.passes)
+      return c.json({ error: "Prepaid passes are not set up yet." }, 503);
+    const origin = appOrigin(c.req.raw, c.env);
+    if (!origin)
+      return c.json({ error: "App origin is not configured." }, 503);
+    const db = c.get("db");
+    const userId = c.get("user").id;
+    const pendingUrl = (current, now) => current && current.package_key === pkg.key && current.checkout_url && current.checkout_session_id && !current.checkout_session_id.startsWith(CHECKOUT_CLAIM_PREFIX) && current.checkout_started_at !== null && now - current.checkout_started_at < CHECKOUT_SESSION_TTL_MS ? current.checkout_url : null;
+    await db.run(`INSERT INTO pass_checkouts (owner_sub, provider, package_key, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT (owner_sub) DO NOTHING`, [userId, billing.mode, pkg.key, Date.now()]);
+    let row = await getPassCheckoutRow(db, userId);
+    if (!row)
+      return c.json({ error: "Could not start pass checkout." }, 500);
+    const existingUrl = pendingUrl(row, Date.now());
+    if (existingUrl) {
+      return c.json({
+        pass: await readPassState(db, userId, Date.now()),
+        checkoutUrl: existingUrl
+      });
+    }
+    for (let attempt = 0;attempt < CHECKOUT_WAIT_ATTEMPTS; attempt++) {
+      const now = Date.now();
+      row = await getPassCheckoutRow(db, userId);
+      if (!row)
+        return c.json({ error: "Could not start pass checkout." }, 500);
+      const reusable = pendingUrl(row, now);
+      if (reusable) {
+        return c.json({
+          pass: await readPassState(db, userId, now),
+          checkoutUrl: reusable
+        });
+      }
+      const claimId = `${CHECKOUT_CLAIM_PREFIX}${crypto.randomUUID()}`;
+      await db.run(`UPDATE pass_checkouts
+         SET package_key = ?, checkout_session_id = ?, checkout_url = NULL,
+             checkout_started_at = ?, updated_at = ?
+         WHERE owner_sub = ?
+           AND (
+             checkout_session_id IS NULL
+             OR checkout_started_at IS NULL
+             OR checkout_started_at <= ?
+             OR (checkout_session_id LIKE 'claim:%' AND checkout_started_at <= ?)
+             OR (package_key <> ? AND checkout_session_id NOT LIKE 'claim:%')
+           )`, [
+        pkg.key,
+        claimId,
+        now,
+        now,
+        userId,
+        now - CHECKOUT_SESSION_TTL_MS,
+        now - CHECKOUT_CLAIM_TTL_MS,
+        pkg.key
+      ]);
+      const claimed = await getPassCheckoutRow(db, userId);
+      if (!claimed)
+        return c.json({ error: "Could not start pass checkout." }, 500);
+      row = claimed;
+      if (row.checkout_session_id !== claimId) {
+        await new Promise((resolve) => setTimeout(resolve, CHECKOUT_WAIT_MS));
+        continue;
+      }
+      let checkout;
+      try {
+        checkout = await billing.createCheckout({
+          purpose: "pass",
+          ownerId: userId,
+          packageKey: pkg.key,
+          ownerEmail: c.get("user").email,
+          origin
+        });
+      } catch (error) {
+        console.error("Pass checkout failed", error instanceof Error ? error.message : error);
+        await db.run(`UPDATE pass_checkouts
+           SET checkout_session_id = NULL, checkout_url = NULL, checkout_started_at = NULL,
+               updated_at = ?
+           WHERE owner_sub = ? AND checkout_session_id = ?`, [Date.now(), userId, claimId]);
+        return c.json({ error: "Could not start pass checkout. Please try again." }, 502);
+      }
+      if (!checkout.url) {
+        const started = Date.now();
+        await db.run(`UPDATE pass_checkouts
+           SET checkout_session_id = NULL, checkout_url = NULL, checkout_started_at = NULL,
+               updated_at = ?
+           WHERE owner_sub = ? AND checkout_session_id = ?`, [started, userId, claimId]);
+        const effect = await applyPassPurchase(db, {
+          provider: billing.mode,
+          ownerId: userId,
+          packageKey: pkg.key,
+          paymentId: checkout.id,
+          sessionId: null,
+          eventAt: started,
+          now: started
+        });
+        if (effect && paywallEnabled(c.env))
+          await syncPassEffect(db, effect, started);
+        return c.json({ pass: await readPassState(db, userId, Date.now()), checkoutUrl: null });
+      }
+      const savedAt = Date.now();
+      await db.run(`UPDATE pass_checkouts
+         SET checkout_session_id = ?, checkout_url = ?, checkout_started_at = ?, updated_at = ?
+         WHERE owner_sub = ? AND checkout_session_id = ?`, [checkout.id, checkout.url, savedAt, savedAt, userId, claimId]);
+      const saved = await getPassCheckoutRow(db, userId);
+      if (!saved)
+        return c.json({ error: "Could not start pass checkout." }, 500);
+      if (saved.checkout_session_id === checkout.id && saved.checkout_url) {
+        return c.json({
+          pass: await readPassState(db, userId, Date.now()),
+          checkoutUrl: saved.checkout_url
+        });
+      }
+      return c.json({ error: "Pass checkout is already starting. Please try again." }, 409);
+    }
+    return c.json({ error: "Pass checkout is already starting. Please try again." }, 409);
+  });
   app.post("/api/experiences/:id/video-upload", async (c) => {
     if (!muxConfigured(c.env)) {
       return c.json({
@@ -831,7 +1962,7 @@ function createApp(authenticate = currentUser) {
     if (!row)
       return c.json({ error: "Project not found." }, 404);
     const body = await c.req.json().catch(() => ({}));
-    const fileName = isRecord(body) && typeof body.fileName === "string" ? body.fileName.trim().slice(0, 200) : null;
+    const fileName = isRecord2(body) && typeof body.fileName === "string" ? body.fileName.trim().slice(0, 200) : null;
     const origin = appOrigin(c.req.raw, c.env);
     if (!origin)
       return c.json({ error: "App origin is not configured." }, 503);
@@ -845,8 +1976,15 @@ function createApp(authenticate = currentUser) {
       return c.json({ error: "Mux did not return an upload link." }, 502);
     }
     const now = Date.now();
-    if (row.mux_asset_id)
-      await deleteMuxAsset(c.env, row.mux_asset_id);
+    if (row.mux_asset_id || row.mux_upload_id) {
+      try {
+        await deleteMuxVideo(c.env, { assetId: row.mux_asset_id, uploadId: row.mux_upload_id });
+      } catch {
+        return c.json({
+          error: "Could not remove the old video from Mux. The project was not changed. Try again."
+        }, 502);
+      }
+    }
     await c.get("db").run(`UPDATE experiences
          SET video_provider = 'mux', video_status = 'uploading', video_error = NULL,
              mux_upload_id = ?, mux_asset_id = NULL, mux_playback_id = NULL, mp4_url = NULL,
@@ -871,8 +2009,15 @@ function createApp(authenticate = currentUser) {
     if (!row)
       return c.json({ error: "Project not found." }, 404);
     const now = Date.now();
-    if (row.mux_asset_id)
-      await deleteMuxAsset(c.env, row.mux_asset_id);
+    if (row.mux_asset_id || row.mux_upload_id) {
+      try {
+        await deleteMuxVideo(c.env, { assetId: row.mux_asset_id, uploadId: row.mux_upload_id });
+      } catch {
+        return c.json({
+          error: "Could not remove the old video from Mux. The project was not changed. Try again."
+        }, 502);
+      }
+    }
     await c.get("db").run(`UPDATE experiences
          SET video_provider = 'demo', video_status = 'ready', video_error = NULL,
              mux_upload_id = NULL, mux_asset_id = NULL, mux_playback_id = NULL,
@@ -909,7 +2054,7 @@ function createApp(authenticate = currentUser) {
     if (!row)
       return c.json({ error: "Project not found." }, 404);
     const body = await c.req.json().catch(() => null);
-    if (!isRecord(body))
+    if (!isRecord2(body))
       return c.json({ error: "Invalid request." }, 400);
     const now = Date.now();
     let bytes = null;
@@ -939,13 +2084,14 @@ function createApp(authenticate = currentUser) {
         if (!row.mux_playback_id) {
           return c.json({ error: "This video has no Mux playback yet." }, 400);
         }
-        const url = new URL(`${MUX_IMAGE_BASE}/${row.mux_playback_id}/thumbnail.jpg`);
-        url.searchParams.set("time", String(body.time));
-        url.searchParams.set("width", "1600");
-        url.searchParams.set("fit_mode", "preserve");
+        const url = muxThumbnailUrl({
+          playbackId: row.mux_playback_id,
+          time: body.time,
+          width: 1600
+        });
         let response;
         try {
-          response = await fetch(url.toString());
+          response = await fetch(url);
         } catch {
           return c.json({ error: "Could not get that frame from Mux. Try again." }, 502);
         }
@@ -980,14 +2126,14 @@ function createApp(authenticate = currentUser) {
     if (!row.source_kind)
       return c.json({ error: "Add a photo or frame first." }, 400);
     const body = await c.req.json().catch(() => null);
-    if (!isRecord(body))
+    if (!isRecord2(body))
       return c.json({ error: "Invalid request." }, 400);
     if (!isCropRect(body.crop, getPhotoAspect(row.card_size))) {
       const shape = isLandscapeCard(row.card_size) ? "4:3 landscape" : "3:4 portrait";
       return c.json({ error: `The photo window must be a ${shape} crop inside the image.` }, 400);
     }
     const quality = body.quality;
-    if (!isRecord(quality) || !["good", "weak", "flat"].includes(quality.level) || typeof quality.score !== "number" || !Number.isFinite(quality.score) || quality.score < 0 || quality.score > 100 || !Array.isArray(quality.reasons) || quality.reasons.length > 5 || quality.reasons.some((reason) => typeof reason !== "string" || reason.length > 200)) {
+    if (!isRecord2(quality) || !["good", "weak", "flat"].includes(quality.level) || typeof quality.score !== "number" || !Number.isFinite(quality.score) || quality.score < 0 || quality.score > 100 || !Array.isArray(quality.reasons) || quality.reasons.length > 5 || quality.reasons.some((reason) => typeof reason !== "string" || reason.length > 200)) {
       return c.json({ error: "Invalid photo check result." }, 400);
     }
     if (quality.level === "flat") {
@@ -1036,6 +2182,15 @@ function createApp(authenticate = currentUser) {
     const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
       return c.json({ error: "Project not found." }, 404);
+    const now = Date.now();
+    const paywall = paywallEnabled(c.env);
+    const hasAccess = !paywall || row.payment_status === "paid" || await ownerPassActive(c.get("db"), row.owner_sub, now);
+    if (!hasAccess) {
+      await suspendOwnerProjects(c.get("db"), row.owner_sub, now);
+      return c.json({
+        error: "Publishing is locked. Buy a prepaid pass or pay for this project before you publish it."
+      }, 402);
+    }
     const meta = parseTargetMeta(row.target_meta);
     if (row.video_status !== "ready" || !row.mp4_url) {
       return c.json({ error: "Wait for the video to finish processing first." }, 400);
@@ -1060,12 +2215,8 @@ function createApp(authenticate = currentUser) {
       return c.json({ error: "The photo files are missing. Save the photo again." }, 400);
     }
     const slug = row.slug || await uniqueSlug(c.get("db"));
-    const now = Date.now();
-    await c.get("db").run("UPDATE experiences SET status = 'published', slug = ?, updated_at = ? WHERE id = ?", [
-      slug,
-      now,
-      row.id
-    ]);
+    const viaPass = paywall && row.payment_status !== "paid";
+    await c.get("db").run("UPDATE experiences SET status = 'published', slug = ?, suspended_for_billing = 0, pass_published = ?, updated_at = ? WHERE id = ?", [slug, viaPass ? 1 : 0, now, row.id]);
     const updated = await getExperienceRow(c.get("db"), row.id, c.get("user").id);
     return c.json({ experience: experienceFor(c, updated) });
   });
@@ -1076,10 +2227,7 @@ function createApp(authenticate = currentUser) {
     if (row.status !== "published") {
       return c.json({ error: "Only a published project can be disabled." }, 400);
     }
-    await c.get("db").run("UPDATE experiences SET status = 'disabled', updated_at = ? WHERE id = ?", [
-      Date.now(),
-      row.id
-    ]);
+    await c.get("db").run("UPDATE experiences SET status = 'disabled', suspended_for_billing = 0, updated_at = ? WHERE id = ?", [Date.now(), row.id]);
     const updated = await getExperienceRow(c.get("db"), row.id, c.get("user").id);
     return c.json({ experience: experienceFor(c, updated) });
   });
@@ -1087,12 +2235,20 @@ function createApp(authenticate = currentUser) {
     const row = await getExperienceRow(c.get("db"), c.req.param("id"), c.get("user").id);
     if (!row)
       return c.json({ error: "Project not found." }, 404);
+    if (row.mux_asset_id || row.mux_upload_id) {
+      try {
+        await deleteMuxVideo(c.env, { assetId: row.mux_asset_id, uploadId: row.mux_upload_id });
+      } catch (error) {
+        console.error("Mux cleanup failed", error instanceof Error ? error.message : error);
+        return c.json({
+          error: "Could not delete the video from Mux. The project was not deleted. Try again."
+        }, 502);
+      }
+    }
     await Promise.all([
       c.get("files").delete(sourceKey(row.id)),
       c.get("files").delete(targetKey(row.id))
     ]);
-    if (row.mux_asset_id)
-      await deleteMuxAsset(c.env, row.mux_asset_id);
     await c.get("db").run("DELETE FROM experiences WHERE id = ? AND owner_sub = ?", [row.id, c.get("user").id]);
     return c.json({ ok: true });
   });
@@ -1269,7 +2425,15 @@ function envFromValues(values, createClient = neonClient) {
     BETTER_AUTH_SECRET: secret,
     MUX_TOKEN_ID: values.MUX_TOKEN_ID,
     MUX_TOKEN_SECRET: values.MUX_TOKEN_SECRET,
-    MUX_WEBHOOK_SECRET: values.MUX_WEBHOOK_SECRET
+    MUX_WEBHOOK_SECRET: values.MUX_WEBHOOK_SECRET,
+    DODO_API_KEY: values.DODO_API_KEY?.trim(),
+    DODO_PRODUCT_ID: values.DODO_PRODUCT_ID?.trim(),
+    DODO_PASS_1M_PRODUCT_ID: values.DODO_PASS_1M_PRODUCT_ID?.trim(),
+    DODO_PASS_3M_PRODUCT_ID: values.DODO_PASS_3M_PRODUCT_ID?.trim(),
+    DODO_PASS_12M_PRODUCT_ID: values.DODO_PASS_12M_PRODUCT_ID?.trim(),
+    DODO_WEBHOOK_SECRET: values.DODO_WEBHOOK_SECRET?.trim(),
+    DODO_API_BASE_URL: values.DODO_API_BASE_URL?.trim(),
+    PAYWALL_ENABLED: values.PAYWALL_ENABLED?.trim()
   };
   const databaseUrl = values.DATABASE_URL?.trim();
   if (databaseUrl) {

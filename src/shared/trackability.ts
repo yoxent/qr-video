@@ -92,3 +92,28 @@ export function analyzeLuminance(
 
   return { level, score, reasons }
 }
+
+// Sample positions across a clip, skipping the first and last 8%.
+export const FRAME_SAMPLE_FRACTIONS = [0.08, 0.22, 0.36, 0.5, 0.64, 0.78, 0.92]
+
+/** Times to check when looking for the best tracking frame, rounded to the picker step. */
+export function sampleFrameTimes(duration: number): number[] {
+  if (!Number.isFinite(duration) || duration <= 0) return []
+  const max = Math.max(0.1, duration - 0.05)
+  const times: number[] = []
+  for (const fraction of FRAME_SAMPLE_FRACTIONS) {
+    const time = Math.min(max, Math.max(0, Math.round((duration * fraction) / 0.05) * 0.05))
+    if (!times.includes(time)) times.push(time)
+  }
+  return times
+}
+
+/** Keep the highest scores first. Ties go to the earlier frame. */
+export function bestFrames<F extends { time: number; quality: TargetQuality }>(
+  frames: F[],
+  limit = 3,
+): F[] {
+  return [...frames]
+    .sort((a, b) => b.quality.score - a.quality.score || a.time - b.time)
+    .slice(0, limit)
+}

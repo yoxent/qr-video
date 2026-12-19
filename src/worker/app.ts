@@ -3,11 +3,16 @@ import { bodyLimit } from 'hono/body-limit'
 import { isCropRect } from '../shared/crop'
 import { DEMO_EXPERIENCE, DEMO_SLUG, DEMO_VIDEO } from '../shared/demo'
 import { CARD_SIZES, getPhotoAspect, isLandscapeCard } from '../shared/layout'
+import { MUX_IMAGE_BASE, muxThumbnailUrl } from '../shared/mux-image'
+import { passPackageFor } from '../shared/pass'
 import type {
+  BorderColor,
+  BorderStyle,
   CardSizeId,
   Experience,
   ImageTargetData,
   LayoutMode,
+  PassState,
   PublicExperience,
   TargetMeta,
   ThemeId,
@@ -22,23 +27,34 @@ import {
   type CurrentUser,
   type Env,
 } from './auth'
+import { billingEngineFor, billingMode, paywallEnabled, type BillingEvent } from './billing'
 import {
   EXPERIENCE_COLUMNS,
   ensureSchema,
   findExperienceByMuxAsset,
   findExperienceByMuxUpload,
   getExperienceRow,
+  getExperienceRowByPreviewToken,
   getExperienceRowBySlug,
+  getPassCheckoutRow,
   mapExperience,
   parseTargetMeta,
   type Database,
   type ExperienceRow,
+  type PassCheckoutRow,
 } from './db'
 import type { FileStore } from './files'
 import {
+  applyPassDisputeRemoval,
+  applyPassDisputeRestore,
+  applyPassPurchase,
+  applyPassRefund,
+  readPassState,
+  type PassEffect,
+} from './pass'
+import {
   createMuxUpload,
-  deleteMuxAsset,
-  MUX_IMAGE_BASE,
+  deleteMuxVideo,
   muxConfigured,
   syncExperienceVideo,
   verifyMuxWebhook,
@@ -55,6 +71,14 @@ const MAX_IMAGE_BYTES = 3 * 1024 * 1024
 const MAX_TARGET_BYTES = 1.5 * 1024 * 1024
 const MAX_REQUEST_BYTES = 4.5 * 1024 * 1024
 const SLUG_ALPHABET = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+// Checkout sessions expire 24 hours after creation. Reuse a pending one for
+// slightly less than that.
+const CHECKOUT_SESSION_TTL_MS = 23 * 60 * 60 * 1000
+// A claim marks a checkout request that is talking to the payment provider right now.
+const CHECKOUT_CLAIM_TTL_MS = 60 * 1000
+const CHECKOUT_CLAIM_PREFIX = 'claim:'
+const CHECKOUT_WAIT_ATTEMPTS = 20
+const CHECKOUT_WAIT_MS = 100
 
 function decodeJpegDataUrl(value: unknown, maxBytes: number): Uint8Array | null {
   if (typeof value !== 'string' || !value.startsWith('data:image/jpeg;base64,')) return null
@@ -92,6 +116,23 @@ async function uniqueSlug(db: Database): Promise<string> {
   throw new Error('Could not create a unique link.')
 }
 
+function randomToken(length: number): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(length))
+  return [...bytes].map((b) => SLUG_ALPHABET[b % SLUG_ALPHABET.length]).join('')
+}
+
+async function uniquePreviewToken(db: Database): Promise<string> {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const token = randomToken(16)
+    const existing = await db.first<{ id: string }>(
+      'SELECT id FROM experiences WHERE preview_token = ?',
+      [token],
+    )
+    if (!existing) return token
+  }
+  throw new Error('Could not create a private preview link.')
+}
+
 function sourceKey(id: string) {
   return `experiences/${id}/source.jpg`
 }
@@ -103,10 +144,199 @@ function experienceFor(c: Context<AppContext>, row: ExperienceRow): Experience {
   return mapExperience(row, publicBaseUrl(c.req.raw, c.env))
 }
 
+// Idempotent: a retried payment webhook does nothing for a project that is
+// already paid. A late payment.succeeded for a payment that was refunded or
+// disputed is ignored, so a refund stays revoked. A new payment has a new id.
+async function markExperiencePaid(
+  db: Database,
+  experienceId: string,
+  paymentId: string,
+  sessionId: string | null,
+): Promise<void> {
+  const now = Date.now()
+  await db.run(
+    `UPDATE experiences
+     SET payment_status = 'paid',
+         payment_id = ?,
+         checkout_session_id = COALESCE(?, checkout_session_id),
+         checkout_url = NULL,
+         checkout_started_at = NULL,
+         revocation_reason = NULL,
+         paid_at = COALESCE(paid_at, ?),
+         suspended_for_billing = 0,
+         pass_published = 0,
+         updated_at = ?
+     WHERE id = ?
+       AND payment_status = 'unpaid'
+       AND (revocation_reason IS NULL OR payment_id IS DISTINCT FROM ?)`,
+    [paymentId, sessionId, now, now, experienceId, paymentId],
+  )
+}
+
+// A refund or a lost dispute removes publishing access and takes a published
+// project offline. Only a full refund reaches here; partial refunds keep access.
+async function revokeExperiencePayment(
+  db: Database,
+  paymentId: string,
+  reason: 'refund' | 'dispute',
+): Promise<void> {
+  const now = Date.now()
+  // A dispute does not overwrite an earlier refund; a refund always wins.
+  const guard =
+    reason === 'dispute'
+      ? "payment_status = 'paid'"
+      : "(payment_status = 'paid' OR revocation_reason IS DISTINCT FROM 'refund')"
+  await db.run(
+    `UPDATE experiences
+     SET payment_status = 'unpaid',
+         revocation_reason = ?,
+         paid_at = NULL,
+         checkout_session_id = NULL,
+         checkout_url = NULL,
+         checkout_started_at = NULL,
+         status = CASE WHEN status = 'published' THEN 'disabled' ELSE status END,
+         updated_at = ?
+     WHERE payment_id = ? AND ${guard}`,
+    [reason, now, paymentId],
+  )
+}
+
+// A dispute resolved in the owner's favor restores access. A refund does not.
+async function restoreExperiencePayment(db: Database, paymentId: string): Promise<void> {
+  const now = Date.now()
+  await db.run(
+    `UPDATE experiences
+     SET payment_status = 'paid',
+         revocation_reason = NULL,
+         paid_at = ?,
+         updated_at = ?
+     WHERE payment_id = ? AND payment_status = 'unpaid' AND revocation_reason = 'dispute'`,
+    [now, now, paymentId],
+  )
+}
+
+async function ownerPassActive(db: Database, ownerSub: string, now: number): Promise<boolean> {
+  return (await readPassState(db, ownerSub, now)).active
+}
+
+async function publicAccessAllowed(
+  db: Database,
+  row: ExperienceRow,
+  now: number,
+  paywall = true,
+): Promise<boolean> {
+  if (!paywall) return true
+  if (row.payment_status === 'paid') return true
+  if (await ownerPassActive(db, row.owner_sub, now)) return true
+  await suspendOwnerProjects(db, row.owner_sub, now)
+  return false
+}
+
+// A pass suspends only published projects that were not bought one-time.
+// The flag records which rows this process took offline so a later pass
+// restores only those rows, never a project the owner disabled herself.
+async function suspendOwnerProjects(db: Database, ownerSub: string, now: number): Promise<void> {
+  await db.run(
+    `UPDATE experiences
+     SET status = 'disabled', suspended_for_billing = 1, updated_at = ?
+     WHERE owner_sub = ? AND status = 'published' AND payment_status <> 'paid'`,
+    [now, ownerSub],
+  )
+}
+
+async function restoreSuspendedProjects(db: Database, ownerSub: string, now: number): Promise<void> {
+  await db.run(
+    `UPDATE experiences
+     SET status = 'published', suspended_for_billing = 0, updated_at = ?
+     WHERE owner_sub = ? AND suspended_for_billing = 1 AND status = 'disabled'
+       AND payment_status <> 'paid'`,
+    [now, ownerSub],
+  )
+  await db.run(
+    `UPDATE experiences SET suspended_for_billing = 0
+     WHERE owner_sub = ? AND suspended_for_billing = 1 AND payment_status = 'paid'`,
+    [ownerSub],
+  )
+}
+
+async function ownerPassState(
+  db: Database,
+  ownerSub: string,
+  now: number,
+  paywall = true,
+): Promise<PassState> {
+  const state = await readPassState(db, ownerSub, now)
+  if (!paywall || state.active) await restoreSuspendedProjects(db, ownerSub, now)
+  else await suspendOwnerProjects(db, ownerSub, now)
+  return state
+}
+
+async function syncPassEffect(db: Database, effect: PassEffect, now: number): Promise<void> {
+  if (effect.state.active) await restoreSuspendedProjects(db, effect.owner, now)
+  else await suspendOwnerProjects(db, effect.owner, now)
+}
+
+async function applyBillingEvent(
+  db: Database,
+  event: BillingEvent,
+  paywall = true,
+): Promise<void> {
+  const now = Date.now()
+  const syncEffect = async (effect: PassEffect | null) => {
+    if (effect && paywall) await syncPassEffect(db, effect, now)
+  }
+  if (event.kind === 'paid') {
+    await markExperiencePaid(db, event.experienceId, event.paymentId, event.sessionId)
+    return
+  }
+  if (event.kind === 'pass_paid') {
+    await syncEffect(
+      await applyPassPurchase(db, {
+        provider: event.provider,
+        ownerId: event.ownerId,
+        packageKey: event.packageKey,
+        paymentId: event.paymentId,
+        sessionId: event.sessionId,
+        eventAt: event.eventAt,
+        now,
+      }),
+    )
+    return
+  }
+  if (event.kind === 'revoked') {
+    if (!(event.reason === 'refund' && event.partial)) {
+      await revokeExperiencePayment(db, event.paymentId, event.reason)
+    }
+    await syncEffect(
+      event.reason === 'refund'
+        ? await applyPassRefund(db, event.paymentId, event.eventAt, now)
+        : await applyPassDisputeRemoval(
+            db,
+            event.paymentId,
+            event.disputeId ?? event.paymentId,
+            event.eventAt,
+            now,
+          ),
+    )
+    return
+  }
+  await restoreExperiencePayment(db, event.paymentId)
+  await syncEffect(
+    await applyPassDisputeRestore(
+      db,
+      event.paymentId,
+      event.disputeId,
+      event.eventAt,
+      now,
+    ),
+  )
+}
+
 export function buildTargetJson(
   row: ExperienceRow,
   meta: TargetMeta,
   baseUrl: string,
+  targetImagePath = `${baseUrl}/api/public/experiences/${row.slug}/target.jpg`,
 ): ImageTargetData {
   const crop = meta.crop
   return {
@@ -120,7 +350,7 @@ export function buildTargetJson(
       originalWidth: crop.originalWidth,
       originalHeight: crop.originalHeight,
     },
-    imagePath: `${baseUrl}/api/public/experiences/${row.slug}/target.jpg`,
+    imagePath: targetImagePath,
     metadata: null,
     name: `stillplay-${row.id}`,
     resources: {
@@ -131,6 +361,27 @@ export function buildTargetJson(
     },
     created: row.target_updated_at || row.created_at,
     updated: row.target_updated_at || row.updated_at,
+  }
+}
+
+function publicExperienceFor(
+  row: ExperienceRow,
+  meta: TargetMeta,
+  slug: string,
+  baseUrl: string,
+  targetImagePath: string,
+): PublicExperience {
+  return {
+    slug,
+    title: row.title,
+    caption: row.caption,
+    mp4Url: row.mp4_url || '',
+    videoWidth: row.video_width,
+    videoHeight: row.video_height,
+    fitMode: row.fit_mode as VideoFit,
+    // Cards now print on plain white paper. Keep the legacy value only for the demo.
+    theme: 'white' as ThemeId,
+    target: buildTargetJson(row, meta, baseUrl, targetImagePath),
   }
 }
 
@@ -185,17 +436,26 @@ export function createApp(authenticate: Authenticate = currentUser) {
     })
   })
 
-  app.get('/api/session', async (c) =>
-    c.json({
-      user: await authenticate(c.req.raw, c.env),
+  app.get('/api/session', async (c) => {
+    const user = await authenticate(c.req.raw, c.env)
+    let pass: PassState = { active: false, expiresAt: null }
+    if (user && c.env.DB) {
+      await ensureSchema(c.env.DB)
+      pass = await ownerPassState(c.env.DB, user.id, Date.now(), paywallEnabled(c.env))
+    }
+    return c.json({
+      user,
       mode: sessionMode(c.req.raw, c.env),
       database: Boolean(c.env.DB),
       storage: Boolean(c.env.FILES),
       mux: muxConfigured(c.env),
+      billing: billingMode(c.req.raw, c.env),
+      paywall: paywallEnabled(c.env),
+      pass,
       publicBaseUrl: publicBaseUrl(c.req.raw, c.env),
       imageBaseUrl: MUX_IMAGE_BASE,
-    }),
-  )
+    })
+  })
 
   // Public AR page shell. The page itself fetches public data by slug.
   const serveAr: Handler<AppContext> = async (c) => {
@@ -225,6 +485,8 @@ export function createApp(authenticate: Authenticate = currentUser) {
     headers.set('Cache-Control', 'no-cache')
     return new Response(response.body, { status: response.status, headers })
   }
+  app.get('/e/preview/:token', serveAr)
+  app.get('/e/preview/:token/', serveAr)
   app.get('/e/:slug', serveAr)
   app.get('/e/:slug/', serveAr)
 
@@ -241,22 +503,21 @@ export function createApp(authenticate: Authenticate = currentUser) {
     if (!row || row.status !== 'published' || !row.slug) {
       return c.json({ error: 'This experience is unavailable.' }, 404)
     }
+    if (!(await publicAccessAllowed(c.env.DB, row, Date.now(), paywallEnabled(c.env)))) {
+      return c.json({ error: 'This experience is unavailable.' }, 404)
+    }
     const meta = parseTargetMeta(row.target_meta)
     if (!meta || !row.mp4_url) {
       return c.json({ error: 'This experience is unavailable.' }, 404)
     }
     const base = publicBaseUrl(c.req.raw, c.env)
-    const experience: PublicExperience = {
-      slug: row.slug,
-      title: row.title,
-      caption: row.caption,
-      mp4Url: row.mp4_url,
-      videoWidth: row.video_width,
-      videoHeight: row.video_height,
-      fitMode: row.fit_mode as VideoFit,
-      theme: row.theme as ThemeId,
-      target: buildTargetJson(row, meta, base),
-    }
+    const experience = publicExperienceFor(
+      row,
+      meta,
+      row.slug,
+      base,
+      `${base}/api/public/experiences/${row.slug}/target.jpg`,
+    )
     c.header('Cache-Control', 'public, max-age=30')
     return c.json({ experience })
   })
@@ -269,12 +530,54 @@ export function createApp(authenticate: Authenticate = currentUser) {
     if (!row || row.status !== 'published' || !row.target_meta) {
       return c.json({ error: 'Not found.' }, 404)
     }
+    if (!(await publicAccessAllowed(c.env.DB, row, Date.now(), paywallEnabled(c.env)))) {
+      return c.json({ error: 'Not found.' }, 404)
+    }
     const file = await c.env.FILES.get(targetKey(row.id))
     if (!file) return c.json({ error: 'Not found.' }, 404)
     return new Response(file.bytes, {
       headers: {
         'Content-Type': file.contentType,
         'Cache-Control': 'public, max-age=60',
+        'Access-Control-Allow-Origin': '*',
+      },
+    })
+  })
+
+  // Private preview data for an unpublished project. Anyone with the link can
+  // open it, so the token is the secret and responses are never cached.
+  app.get('/api/public/preview/:token', async (c) => {
+    if (!c.env.DB) return c.json({ error: 'This experience is unavailable.' }, 404)
+    await ensureSchema(c.env.DB)
+    const token = c.req.param('token')
+    const row = await getExperienceRowByPreviewToken(c.env.DB, token)
+    const meta = row ? parseTargetMeta(row.target_meta) : null
+    if (!row || !meta || !row.mp4_url) {
+      return c.json({ error: 'This experience is unavailable.' }, 404)
+    }
+    const base = publicBaseUrl(c.req.raw, c.env)
+    const experience = publicExperienceFor(
+      row,
+      meta,
+      row.slug ?? 'preview',
+      base,
+      `${base}/api/public/preview/${token}/target.jpg`,
+    )
+    c.header('Cache-Control', 'private, no-store')
+    return c.json({ experience })
+  })
+
+  app.get('/api/public/preview/:token/target.jpg', async (c) => {
+    if (!c.env.DB || !c.env.FILES) return c.json({ error: 'Not found.' }, 404)
+    await ensureSchema(c.env.DB)
+    const row = await getExperienceRowByPreviewToken(c.env.DB, c.req.param('token'))
+    if (!row || !row.target_meta) return c.json({ error: 'Not found.' }, 404)
+    const file = await c.env.FILES.get(targetKey(row.id))
+    if (!file) return c.json({ error: 'Not found.' }, 404)
+    return new Response(file.bytes, {
+      headers: {
+        'Content-Type': file.contentType,
+        'Cache-Control': 'private, no-store',
         'Access-Control-Allow-Origin': '*',
       },
     })
@@ -319,6 +622,31 @@ export function createApp(authenticate: Authenticate = currentUser) {
     return c.json({ ok: true })
   })
 
+  // Dodo Payments sends these from outside the app origin. The signature is the gate.
+  app.post('/api/webhooks/dodo', async (c) => {
+    if (!c.env.DB) return c.json({ error: 'Webhook is not configured.' }, 503)
+    const billing = billingEngineFor(c.req.raw, c.env)
+    if (!billing || billing.mode === 'test') {
+      return c.json({ error: 'Webhook is not configured.' }, 503)
+    }
+    const rawBody = await c.req.text()
+    const result = await billing.verifyWebhook(rawBody, {
+      id: c.req.header('webhook-id') ?? null,
+      timestamp: c.req.header('webhook-timestamp') ?? null,
+      signature: c.req.header('webhook-signature') ?? null,
+    })
+    if (!result.ok) {
+      return result.error === 'invalid_payload'
+        ? c.json({ error: 'Invalid payload.' }, 400)
+        : c.json({ error: 'Invalid signature.' }, 401)
+    }
+    if (result.event) {
+      await ensureSchema(c.env.DB)
+      await applyBillingEvent(c.env.DB, result.event, paywallEnabled(c.env))
+    }
+    return c.json({ received: true })
+  })
+
   // Owner-only studio API.
   const ownerMiddleware: Handler<AppContext> = async (c, next) => {
     const user = await authenticate(c.req.raw, c.env)
@@ -343,6 +671,8 @@ export function createApp(authenticate: Authenticate = currentUser) {
   }
   app.use('/api/experiences', ownerMiddleware)
   app.use('/api/experiences/*', ownerMiddleware)
+  app.use('/api/billing', ownerMiddleware)
+  app.use('/api/billing/*', ownerMiddleware)
 
   const limitMiddleware = bodyLimit({
     maxSize: MAX_REQUEST_BYTES,
@@ -372,12 +702,13 @@ export function createApp(authenticate: Authenticate = currentUser) {
         ? body.title.trim()
         : 'Untitled project'
     const id = crypto.randomUUID()
+    const previewToken = await uniquePreviewToken(c.get('db'))
     const now = Date.now()
     await c
       .get('db')
       .run(
-        `INSERT INTO experiences (id, owner_sub, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
-        [id, c.get('user').id, title, now, now],
+        `INSERT INTO experiences (id, owner_sub, title, preview_token, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+        [id, c.get('user').id, title, previewToken, now, now],
       )
     const row = await getExperienceRow(c.get('db'), id, c.get('user').id)
     return c.json({ experience: experienceFor(c, row!) }, 201)
@@ -395,7 +726,16 @@ export function createApp(authenticate: Authenticate = currentUser) {
     if (!existing) return c.json({ error: 'Project not found.' }, 404)
     const body: unknown = await c.req.json().catch(() => null)
     if (!isRecord(body)) return c.json({ error: 'Invalid request.' }, 400)
-    const allowed = ['title', 'mode', 'cardSize', 'theme', 'caption', 'fitMode']
+    const allowed = [
+    'title',
+    'mode',
+    'cardSize',
+    'theme',
+    'borderStyle',
+    'borderColor',
+    'caption',
+    'fitMode',
+  ]
     if (Object.keys(body).some((key) => !allowed.includes(key))) {
       return c.json({ error: 'Unknown field.' }, 400)
     }
@@ -428,6 +768,20 @@ export function createApp(authenticate: Authenticate = currentUser) {
       }
       sets.push('theme = ?')
       values.push(body.theme as ThemeId)
+    }
+    if ('borderStyle' in body) {
+      if (!['none', 'hairline', 'double', 'dashed'].includes(body.borderStyle as string)) {
+        return c.json({ error: 'Invalid border style.' }, 400)
+      }
+      sets.push('border_style = ?')
+      values.push(body.borderStyle as BorderStyle)
+    }
+    if ('borderColor' in body) {
+      if (!['ink', 'forest', 'clay', 'slate'].includes(body.borderColor as string)) {
+        return c.json({ error: 'Invalid border color.' }, 400)
+      }
+      sets.push('border_color = ?')
+      values.push(body.borderColor as BorderColor)
     }
     if ('caption' in body) {
       if (typeof body.caption !== 'string' || body.caption.trim().length > 60) {
@@ -468,6 +822,290 @@ export function createApp(authenticate: Authenticate = currentUser) {
       : c.json({ error: 'Project not found.' }, 404)
   })
 
+  // Creates a preview link when the project has none. With renew: true a new
+  // token replaces the old one, so the old preview link stops working.
+  app.post('/api/experiences/:id/preview-link', async (c) => {
+    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
+    if (!row) return c.json({ error: 'Project not found.' }, 404)
+    const body: unknown = await c.req.json().catch(() => ({}))
+    const renew = isRecord(body) && body.renew === true
+    if (row.preview_token && !renew) return c.json({ experience: experienceFor(c, row) })
+    const token = await uniquePreviewToken(c.get('db'))
+    await c.get('db').run('UPDATE experiences SET preview_token = ? WHERE id = ?', [token, row.id])
+    const updated = await getExperienceRow(c.get('db'), row.id, c.get('user').id)
+    return c.json({ experience: experienceFor(c, updated!) })
+  })
+
+  // Turns off the preview link. The old link stops working right away.
+  app.delete('/api/experiences/:id/preview-link', async (c) => {
+    const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
+    if (!row) return c.json({ error: 'Project not found.' }, 404)
+    if (row.preview_token) {
+      await c.get('db').run('UPDATE experiences SET preview_token = NULL WHERE id = ?', [row.id])
+    }
+    const updated = await getExperienceRow(c.get('db'), row.id, c.get('user').id)
+    return c.json({ experience: experienceFor(c, updated!) })
+  })
+
+  // Starts a one-time payment that unlocks publishing for this project.
+  // An unpaid project keeps at most one payable Checkout Session: a second tab
+  // reuses the pending session instead of creating another one.
+  app.post('/api/experiences/:id/checkout', async (c) => {
+    const db = c.get('db')
+    const userId = c.get('user').id
+    let row = await getExperienceRow(db, c.req.param('id'), userId)
+    if (!row) return c.json({ error: 'Project not found.' }, 404)
+
+    const paidResponse = (current: ExperienceRow) =>
+      c.json({ paid: true, checkoutUrl: null, experience: experienceFor(c, current) })
+    const pendingUrl = (current: ExperienceRow, now: number) =>
+      current.payment_status !== 'paid' &&
+      current.checkout_url &&
+      current.checkout_session_id &&
+      !current.checkout_session_id.startsWith(CHECKOUT_CLAIM_PREFIX) &&
+      current.checkout_started_at !== null &&
+      now - current.checkout_started_at < CHECKOUT_SESSION_TTL_MS
+        ? current.checkout_url
+        : null
+
+    if (row.payment_status === 'paid') return paidResponse(row)
+    const existingUrl = pendingUrl(row, Date.now())
+    if (existingUrl) return c.json({ paid: false, checkoutUrl: existingUrl })
+
+    const billing = billingEngineFor(c.req.raw, c.env)
+    if (!billing) return c.json({ error: 'Payments are not set up yet.' }, 503)
+    const origin = appOrigin(c.req.raw, c.env)
+    if (!origin) return c.json({ error: 'App origin is not configured.' }, 503)
+
+    for (let attempt = 0; attempt < CHECKOUT_WAIT_ATTEMPTS; attempt++) {
+      const now = Date.now()
+      if (row.payment_status === 'paid') return paidResponse(row)
+      const reusable = pendingUrl(row, now)
+      if (reusable) return c.json({ paid: false, checkoutUrl: reusable })
+
+      // Claim the right to create the session. Only one request can win.
+      const claimId = `${CHECKOUT_CLAIM_PREFIX}${crypto.randomUUID()}`
+      await db.run(
+        `UPDATE experiences
+         SET checkout_session_id = ?, checkout_url = NULL, checkout_started_at = ?
+         WHERE id = ? AND owner_sub = ? AND payment_status = 'unpaid'
+           AND (
+             checkout_session_id IS NULL
+             OR checkout_started_at IS NULL
+             OR checkout_started_at <= ?
+             OR (checkout_session_id LIKE 'claim:%' AND checkout_started_at <= ?)
+           )`,
+        [
+          claimId,
+          now,
+          row.id,
+          userId,
+          now - CHECKOUT_SESSION_TTL_MS,
+          now - CHECKOUT_CLAIM_TTL_MS,
+        ],
+      )
+      const claimed = await getExperienceRow(db, row.id, userId)
+      if (!claimed) return c.json({ error: 'Project not found.' }, 404)
+      row = claimed
+      if (row.payment_status === 'paid') return paidResponse(row)
+      if (row.checkout_session_id !== claimId) {
+        // Another tab is creating the session or already has one. Wait for it.
+        await new Promise((resolve) => setTimeout(resolve, CHECKOUT_WAIT_MS))
+        const refreshed = await getExperienceRow(db, row.id, userId)
+        if (!refreshed) return c.json({ error: 'Project not found.' }, 404)
+        row = refreshed
+        continue
+      }
+
+      let checkout
+      try {
+        checkout = await billing.createCheckout({
+          purpose: 'project',
+          experienceId: row.id,
+          ownerEmail: c.get('user').email,
+          origin,
+        })
+      } catch (error) {
+        console.error('Checkout failed', error instanceof Error ? error.message : error)
+        // Release the claim so the owner can try again.
+        await db.run(
+          `UPDATE experiences
+           SET checkout_session_id = NULL, checkout_url = NULL, checkout_started_at = NULL
+           WHERE id = ? AND checkout_session_id = ? AND payment_status = 'unpaid'`,
+          [row.id, claimId],
+        )
+        return c.json({ error: 'Could not start checkout. Please try again.' }, 502)
+      }
+      if (!checkout.url) {
+        // Local test provider: unlock at once and skip the hosted checkout redirect.
+        await markExperiencePaid(db, row.id, checkout.id, checkout.id)
+        const updated = await getExperienceRow(db, row.id, userId)
+        return c.json({ paid: true, checkoutUrl: null, experience: experienceFor(c, updated!) })
+      }
+      await db.run(
+        `UPDATE experiences
+         SET checkout_session_id = ?, checkout_url = ?, checkout_started_at = ?
+         WHERE id = ? AND checkout_session_id = ? AND payment_status = 'unpaid'`,
+        [checkout.id, checkout.url, Date.now(), row.id, claimId],
+      )
+      const saved = await getExperienceRow(db, row.id, userId)
+      if (!saved) return c.json({ error: 'Project not found.' }, 404)
+      if (saved.payment_status === 'paid') return paidResponse(saved)
+      return c.json({ paid: false, checkoutUrl: saved.checkout_url ?? checkout.url })
+    }
+    return c.json({ error: 'Checkout is already starting. Please try again.' }, 409)
+  })
+
+  // Starts a prepaid pass checkout for the selected fixed package. An owner
+  // keeps one pending pass checkout, using the same claim pattern as project
+  // checkout so two tabs cannot create two payable sessions.
+  app.post('/api/billing/pass/checkout', async (c) => {
+    const body: unknown = await c.req.json().catch(() => null)
+    if (!isRecord(body)) return c.json({ error: 'Choose a pass package.' }, 400)
+    const pkg = passPackageFor(body.package)
+    if (!pkg) return c.json({ error: 'Choose a pass package.' }, 400)
+
+    const billing = billingEngineFor(c.req.raw, c.env)
+    if (!billing) return c.json({ error: 'Payments are not set up yet.' }, 503)
+    if (!billing.passes) return c.json({ error: 'Prepaid passes are not set up yet.' }, 503)
+    const origin = appOrigin(c.req.raw, c.env)
+    if (!origin) return c.json({ error: 'App origin is not configured.' }, 503)
+
+    const db = c.get('db')
+    const userId = c.get('user').id
+    const pendingUrl = (current: PassCheckoutRow | null, now: number) =>
+      current &&
+      current.package_key === pkg.key &&
+      current.checkout_url &&
+      current.checkout_session_id &&
+      !current.checkout_session_id.startsWith(CHECKOUT_CLAIM_PREFIX) &&
+      current.checkout_started_at !== null &&
+      now - current.checkout_started_at < CHECKOUT_SESSION_TTL_MS
+        ? current.checkout_url
+        : null
+
+    await db.run(
+      `INSERT INTO pass_checkouts (owner_sub, provider, package_key, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT (owner_sub) DO NOTHING`,
+      [userId, billing.mode, pkg.key, Date.now()],
+    )
+    let row = await getPassCheckoutRow(db, userId)
+    if (!row) return c.json({ error: 'Could not start pass checkout.' }, 500)
+    const existingUrl = pendingUrl(row, Date.now())
+    if (existingUrl) {
+      return c.json({
+        pass: await readPassState(db, userId, Date.now()),
+        checkoutUrl: existingUrl,
+      })
+    }
+
+    for (let attempt = 0; attempt < CHECKOUT_WAIT_ATTEMPTS; attempt++) {
+      const now = Date.now()
+      row = await getPassCheckoutRow(db, userId)
+      if (!row) return c.json({ error: 'Could not start pass checkout.' }, 500)
+      const reusable = pendingUrl(row, now)
+      if (reusable) {
+        return c.json({
+          pass: await readPassState(db, userId, now),
+          checkoutUrl: reusable,
+        })
+      }
+
+      const claimId = `${CHECKOUT_CLAIM_PREFIX}${crypto.randomUUID()}`
+      await db.run(
+        `UPDATE pass_checkouts
+         SET package_key = ?, checkout_session_id = ?, checkout_url = NULL,
+             checkout_started_at = ?, updated_at = ?
+         WHERE owner_sub = ?
+           AND (
+             checkout_session_id IS NULL
+             OR checkout_started_at IS NULL
+             OR checkout_started_at <= ?
+             OR (checkout_session_id LIKE 'claim:%' AND checkout_started_at <= ?)
+             OR (package_key <> ? AND checkout_session_id NOT LIKE 'claim:%')
+           )`,
+        [
+          pkg.key,
+          claimId,
+          now,
+          now,
+          userId,
+          now - CHECKOUT_SESSION_TTL_MS,
+          now - CHECKOUT_CLAIM_TTL_MS,
+          pkg.key,
+        ],
+      )
+      const claimed = await getPassCheckoutRow(db, userId)
+      if (!claimed) return c.json({ error: 'Could not start pass checkout.' }, 500)
+      row = claimed
+      if (row.checkout_session_id !== claimId) {
+        await new Promise((resolve) => setTimeout(resolve, CHECKOUT_WAIT_MS))
+        continue
+      }
+
+      let checkout
+      try {
+        checkout = await billing.createCheckout({
+          purpose: 'pass',
+          ownerId: userId,
+          packageKey: pkg.key,
+          ownerEmail: c.get('user').email,
+          origin,
+        })
+      } catch (error) {
+        console.error('Pass checkout failed', error instanceof Error ? error.message : error)
+        await db.run(
+          `UPDATE pass_checkouts
+           SET checkout_session_id = NULL, checkout_url = NULL, checkout_started_at = NULL,
+               updated_at = ?
+           WHERE owner_sub = ? AND checkout_session_id = ?`,
+          [Date.now(), userId, claimId],
+        )
+        return c.json({ error: 'Could not start pass checkout. Please try again.' }, 502)
+      }
+      if (!checkout.url) {
+        // Local test provider: grant the package at once and skip the redirect.
+        const started = Date.now()
+        await db.run(
+          `UPDATE pass_checkouts
+           SET checkout_session_id = NULL, checkout_url = NULL, checkout_started_at = NULL,
+               updated_at = ?
+           WHERE owner_sub = ? AND checkout_session_id = ?`,
+          [started, userId, claimId],
+        )
+        const effect = await applyPassPurchase(db, {
+          provider: billing.mode,
+          ownerId: userId,
+          packageKey: pkg.key,
+          paymentId: checkout.id,
+          sessionId: null,
+          eventAt: started,
+          now: started,
+        })
+        if (effect && paywallEnabled(c.env)) await syncPassEffect(db, effect, started)
+        return c.json({ pass: await readPassState(db, userId, Date.now()), checkoutUrl: null })
+      }
+      const savedAt = Date.now()
+      await db.run(
+        `UPDATE pass_checkouts
+         SET checkout_session_id = ?, checkout_url = ?, checkout_started_at = ?, updated_at = ?
+         WHERE owner_sub = ? AND checkout_session_id = ?`,
+        [checkout.id, checkout.url, savedAt, savedAt, userId, claimId],
+      )
+      const saved = await getPassCheckoutRow(db, userId)
+      if (!saved) return c.json({ error: 'Could not start pass checkout.' }, 500)
+      if (saved.checkout_session_id === checkout.id && saved.checkout_url) {
+        return c.json({
+          pass: await readPassState(db, userId, Date.now()),
+          checkoutUrl: saved.checkout_url,
+        })
+      }
+      return c.json({ error: 'Pass checkout is already starting. Please try again.' }, 409)
+    }
+    return c.json({ error: 'Pass checkout is already starting. Please try again.' }, 409)
+  })
+
   app.post('/api/experiences/:id/video-upload', async (c) => {
     if (!muxConfigured(c.env)) {
       return c.json(
@@ -495,7 +1133,19 @@ export function createApp(authenticate: Authenticate = currentUser) {
       return c.json({ error: 'Mux did not return an upload link.' }, 502)
     }
     const now = Date.now()
-    if (row.mux_asset_id) await deleteMuxAsset(c.env, row.mux_asset_id)
+    if (row.mux_asset_id || row.mux_upload_id) {
+      try {
+        await deleteMuxVideo(c.env, { assetId: row.mux_asset_id, uploadId: row.mux_upload_id })
+      } catch {
+        return c.json(
+          {
+            error:
+              'Could not remove the old video from Mux. The project was not changed. Try again.',
+          },
+          502,
+        )
+      }
+    }
     await c
       .get('db')
       .run(
@@ -525,7 +1175,19 @@ export function createApp(authenticate: Authenticate = currentUser) {
     const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
     if (!row) return c.json({ error: 'Project not found.' }, 404)
     const now = Date.now()
-    if (row.mux_asset_id) await deleteMuxAsset(c.env, row.mux_asset_id)
+    if (row.mux_asset_id || row.mux_upload_id) {
+      try {
+        await deleteMuxVideo(c.env, { assetId: row.mux_asset_id, uploadId: row.mux_upload_id })
+      } catch {
+        return c.json(
+          {
+            error:
+              'Could not remove the old video from Mux. The project was not changed. Try again.',
+          },
+          502,
+        )
+      }
+    }
     await c
       .get('db')
       .run(
@@ -601,13 +1263,14 @@ export function createApp(authenticate: Authenticate = currentUser) {
         if (!row.mux_playback_id) {
           return c.json({ error: 'This video has no Mux playback yet.' }, 400)
         }
-        const url = new URL(`${MUX_IMAGE_BASE}/${row.mux_playback_id}/thumbnail.jpg`)
-        url.searchParams.set('time', String(body.time))
-        url.searchParams.set('width', '1600')
-        url.searchParams.set('fit_mode', 'preserve')
+        const url = muxThumbnailUrl({
+          playbackId: row.mux_playback_id,
+          time: body.time,
+          width: 1600,
+        })
         let response: Response
         try {
-          response = await fetch(url.toString())
+          response = await fetch(url)
         } catch {
           return c.json({ error: 'Could not get that frame from Mux. Try again.' }, 502)
         }
@@ -717,6 +1380,22 @@ export function createApp(authenticate: Authenticate = currentUser) {
   app.post('/api/experiences/:id/publish', async (c) => {
     const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
     if (!row) return c.json({ error: 'Project not found.' }, 404)
+    const now = Date.now()
+    const paywall = paywallEnabled(c.env)
+    const hasAccess =
+      !paywall ||
+      row.payment_status === 'paid' ||
+      (await ownerPassActive(c.get('db'), row.owner_sub, now))
+    if (!hasAccess) {
+      await suspendOwnerProjects(c.get('db'), row.owner_sub, now)
+      return c.json(
+        {
+          error:
+            'Publishing is locked. Buy a prepaid pass or pay for this project before you publish it.',
+        },
+        402,
+      )
+    }
     const meta = parseTargetMeta(row.target_meta)
     if (row.video_status !== 'ready' || !row.mp4_url) {
       return c.json({ error: 'Wait for the video to finish processing first.' }, 400)
@@ -744,14 +1423,13 @@ export function createApp(authenticate: Authenticate = currentUser) {
       return c.json({ error: 'The photo files are missing. Save the photo again.' }, 400)
     }
     const slug = row.slug || (await uniqueSlug(c.get('db')))
-    const now = Date.now()
+    const viaPass = paywall && row.payment_status !== 'paid'
     await c
       .get('db')
-      .run("UPDATE experiences SET status = 'published', slug = ?, updated_at = ? WHERE id = ?", [
-        slug,
-        now,
-        row.id,
-      ])
+      .run(
+        "UPDATE experiences SET status = 'published', slug = ?, suspended_for_billing = 0, pass_published = ?, updated_at = ? WHERE id = ?",
+        [slug, viaPass ? 1 : 0, now, row.id],
+      )
     const updated = await getExperienceRow(c.get('db'), row.id, c.get('user').id)
     return c.json({ experience: experienceFor(c, updated!) })
   })
@@ -764,10 +1442,10 @@ export function createApp(authenticate: Authenticate = currentUser) {
     }
     await c
       .get('db')
-      .run("UPDATE experiences SET status = 'disabled', updated_at = ? WHERE id = ?", [
-        Date.now(),
-        row.id,
-      ])
+      .run(
+        "UPDATE experiences SET status = 'disabled', suspended_for_billing = 0, updated_at = ? WHERE id = ?",
+        [Date.now(), row.id],
+      )
     const updated = await getExperienceRow(c.get('db'), row.id, c.get('user').id)
     return c.json({ experience: experienceFor(c, updated!) })
   })
@@ -775,11 +1453,26 @@ export function createApp(authenticate: Authenticate = currentUser) {
   app.delete('/api/experiences/:id', async (c) => {
     const row = await getExperienceRow(c.get('db'), c.req.param('id'), c.get('user').id)
     if (!row) return c.json({ error: 'Project not found.' }, 404)
+    // Remove the Mux data first. If this fails, keep the local project so the
+    // owner can retry and the app never reports a delete that left an asset behind.
+    if (row.mux_asset_id || row.mux_upload_id) {
+      try {
+        await deleteMuxVideo(c.env, { assetId: row.mux_asset_id, uploadId: row.mux_upload_id })
+      } catch (error) {
+        console.error('Mux cleanup failed', error instanceof Error ? error.message : error)
+        return c.json(
+          {
+            error:
+              'Could not delete the video from Mux. The project was not deleted. Try again.',
+          },
+          502,
+        )
+      }
+    }
     await Promise.all([
       c.get('files').delete(sourceKey(row.id)),
       c.get('files').delete(targetKey(row.id)),
     ])
-    if (row.mux_asset_id) await deleteMuxAsset(c.env, row.mux_asset_id)
     await c
       .get('db')
       .run('DELETE FROM experiences WHERE id = ? AND owner_sub = ?', [row.id, c.get('user').id])

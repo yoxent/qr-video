@@ -1,4 +1,9 @@
 import * as THREE from 'three'
+import {
+  cacheVideo,
+  lookupLocalVideo,
+  targetKeyFor,
+} from '../browser/video-cache'
 import { getTheme } from '../shared/layout'
 import type { PublicExperience } from '../shared/types'
 import './style.css'
@@ -135,6 +140,17 @@ let anchor: THREE.Group | null = null
 let videoPlane: THREE.Mesh | null = null
 let videoTexture: THREE.VideoTexture | null = null
 let engineErrorShown = false
+// Object URL for the locally cached copy of this target's video, when present.
+let localVideoUrl: string | null = null
+let cacheRequested = false
+
+// Fill the local cache once playback actually starts, so a viewer who never
+// plays the video does not cause an extra Mux download.
+function cacheVideoAfterStart() {
+  if (cacheRequested || localVideoUrl || !config) return
+  cacheRequested = true
+  void cacheVideo({ videoUrl: config.mp4Url, targetKey: targetKeyFor(config) })
+}
 
 function setStatus(text: string) {
   statusEl.textContent = text
@@ -177,7 +193,7 @@ function openFallback() {
   } catch {
     // The normal video still works if the AR engine cannot stop cleanly.
   }
-  fallbackVideo.src = config.mp4Url
+  fallbackVideo.src = localVideoUrl || config.mp4Url
   fallbackVideo.muted = false
   show(fallbackView, true)
   show(startOverlay, false)
@@ -524,19 +540,24 @@ async function loadVideo(url: string): Promise<HTMLVideoElement> {
 }
 
 async function boot() {
-  const match = window.location.pathname.match(/^\/e\/([^/]+)\/?$/)
-  let slug = ''
+  const previewMatch = window.location.pathname.match(/^\/e\/preview\/([^/]+)\/?$/)
+  const slugMatch = window.location.pathname.match(/^\/e\/([^/]+)\/?$/)
+  let dataUrl = ''
   try {
-    slug = match ? decodeURIComponent(match[1]!) : ''
+    if (previewMatch) {
+      dataUrl = `/api/public/preview/${encodeURIComponent(decodeURIComponent(previewMatch[1]!))}`
+    } else if (slugMatch) {
+      dataUrl = `/api/public/experiences/${encodeURIComponent(decodeURIComponent(slugMatch[1]!))}`
+    }
   } catch {
-    slug = ''
+    dataUrl = ''
   }
-  if (!slug) {
+  if (!dataUrl) {
     showUnavailable()
     return
   }
   try {
-    const response = await fetch(`/api/public/experiences/${encodeURIComponent(slug)}`, {
+    const response = await fetch(dataUrl, {
       headers: { Accept: 'application/json' },
     })
     if (!response.ok) {
@@ -564,9 +585,16 @@ async function boot() {
   titleEl.textContent = config.title
   startNote.textContent = 'Loading the video…'
 
+  const activeConfig = config
+  localVideoUrl = await lookupLocalVideo({
+    videoUrl: activeConfig.mp4Url,
+    targetKey: targetKeyFor(activeConfig),
+  })
+
   try {
-    video = await loadVideo(config.mp4Url)
+    video = await loadVideo(localVideoUrl || activeConfig.mp4Url)
     wireVideo()
+    video.addEventListener('playing', cacheVideoAfterStart, { once: true })
     startButton.disabled = false
     watchButton.disabled = false
     watchButton.textContent = 'Watch video'
@@ -585,6 +613,7 @@ async function boot() {
 startButton.addEventListener('click', () => void startAR())
 watchButton.addEventListener('click', openFallback)
 fallbackButton.addEventListener('click', openFallback)
+fallbackVideo.addEventListener('playing', cacheVideoAfterStart, { once: true })
 errorWatch.addEventListener('click', openFallback)
 errorReload.addEventListener('click', () => window.location.reload())
 fallbackClose.addEventListener('click', closeFallback)
@@ -614,6 +643,10 @@ window.addEventListener('pagehide', () => {
     window.XR8?.stop?.()
   } catch {
     // Ignore cleanup errors.
+  }
+  if (localVideoUrl) {
+    URL.revokeObjectURL(localVideoUrl)
+    localVideoUrl = null
   }
 })
 

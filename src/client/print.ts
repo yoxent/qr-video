@@ -1,16 +1,18 @@
-import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFImage, type PDFPage } from 'pdf-lib'
-import QRCode from 'qrcode'
+import { cropFromView } from '../shared/crop'
 import {
   INSTRUCTION_TEXT,
+  getBorderColor,
   getCardLayout,
   getCardSize,
   getTheme,
   type Rect,
   type SideLayout,
 } from '../shared/layout'
-import { QR_ERROR_CORRECTION, rasterizeQr, type QrMatrix } from '../shared/qr'
+import { rasterizeQr, type QrMatrix } from '../shared/qr'
 import { analyzeLuminance } from '../shared/trackability'
 import type {
+  BorderColor,
+  BorderStyle,
   CardSizeId,
   CropRect,
   LayoutMode,
@@ -22,23 +24,31 @@ export type PrintOptions = {
   mode: LayoutMode
   cardSize: CardSizeId
   theme: ThemeId
+  borderStyle?: BorderStyle
+  borderColor?: BorderColor
   caption: string
   qrUrl: string
 }
 
 export type PrintAssets = {
   photo: HTMLCanvasElement
-  photoJpeg: Uint8Array
   qr: QrMatrix
 }
 
 export type CardSide = 'single' | 'front' | 'back'
 
 const DPI = 300
-const BLEED = 0.125
-const MARK_MARGIN = 0.25
-const MARK_GAP = 0.04
-const MARK_LEN = 0.16
+
+// Border strokes in inches for the card canvas.
+type BorderStroke = { inset: number; thickness: number; dash?: [number, number] }
+const BORDER_STROKES: Record<Exclude<BorderStyle, 'none'>, BorderStroke[]> = {
+  hairline: [{ inset: 0.16, thickness: 0.03 }],
+  double: [
+    { inset: 0.16, thickness: 0.03 },
+    { inset: 0.215, thickness: 0.015 },
+  ],
+  dashed: [{ inset: 0.16, thickness: 0.035, dash: [0.14, 0.09] }],
+}
 
 export function loadImageFromBlob(blob: Blob): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -116,12 +126,12 @@ async function withPngDpi(blob: Blob, dpi: number): Promise<Blob> {
   return new Blob([output], { type: 'image/png' })
 }
 
-export async function makeCroppedPhoto(
+export function makeCroppedPhoto(
   source: CanvasImageSource,
   crop: CropRect,
   width = 1200,
   height = 1600,
-): Promise<{ canvas: HTMLCanvasElement; jpegBytes: Uint8Array }> {
+): HTMLCanvasElement {
   const canvas = document.createElement('canvas')
   canvas.width = width
   canvas.height = height
@@ -129,14 +139,10 @@ export async function makeCroppedPhoto(
   ctx.imageSmoothingEnabled = true
   ctx.imageSmoothingQuality = 'high'
   ctx.drawImage(source, crop.left, crop.top, crop.width, crop.height, 0, 0, width, height)
-  const blob = await canvasToBlob(canvas, 'image/jpeg', 0.93)
-  return { canvas, jpegBytes: new Uint8Array(await blob.arrayBuffer()) }
+  return canvas
 }
 
-export function makeLuminance(
-  source: CanvasImageSource,
-  crop: CropRect,
-): { dataUrl: string; quality: TargetQuality } {
+function drawCropGray(source: CanvasImageSource, crop: CropRect) {
   const landscape = crop.width > crop.height
   const width = landscape ? 640 : 480
   const height = landscape ? 480 : 640
@@ -151,10 +157,21 @@ export function makeLuminance(
   const gray = new Uint8ClampedArray(width * height)
   for (let i = 0; i < gray.length; i++) {
     const p = i * 4
-    const value = Math.round(
+    gray[i] = Math.round(
       0.299 * image.data[p]! + 0.587 * image.data[p + 1]! + 0.114 * image.data[p + 2]!,
     )
-    gray[i] = value
+  }
+  return { canvas, ctx, image, gray, width, height }
+}
+
+export function makeLuminance(
+  source: CanvasImageSource,
+  crop: CropRect,
+): { dataUrl: string; quality: TargetQuality } {
+  const { canvas, ctx, image, gray, width, height } = drawCropGray(source, crop)
+  for (let i = 0; i < gray.length; i++) {
+    const p = i * 4
+    const value = gray[i]!
     image.data[p] = value
     image.data[p + 1] = value
     image.data[p + 2] = value
@@ -163,6 +180,18 @@ export function makeLuminance(
   const quality = analyzeLuminance(gray, width, height)
   ctx.putImageData(image, 0, 0)
   return { dataUrl: canvas.toDataURL('image/jpeg', 0.9), quality }
+}
+
+/** Score a whole frame with the same centered photo window that the crop editor starts with. */
+export function analyzeFrameTrackability(
+  source: CanvasImageSource,
+  width: number,
+  height: number,
+  aspect: number,
+): TargetQuality {
+  const crop = cropFromView(width, height, 1, 0, 0, aspect)
+  const { gray, width: w, height: h } = drawCropGray(source, crop)
+  return analyzeLuminance(gray, w, h)
 }
 
 function drawQrCanvas(
@@ -311,6 +340,26 @@ function drawSideCanvas(
   }
 }
 
+function drawCanvasBorder(
+  ctx: CanvasRenderingContext2D,
+  options: PrintOptions,
+  width: number,
+  height: number,
+  dpi: number,
+) {
+  const style = options.borderStyle ?? 'none'
+  if (style === 'none') return
+  ctx.save()
+  ctx.strokeStyle = getBorderColor(options.borderColor ?? 'ink').hex
+  for (const stroke of BORDER_STROKES[style]) {
+    const inset = stroke.inset * dpi
+    ctx.lineWidth = stroke.thickness * dpi
+    ctx.setLineDash(stroke.dash ? stroke.dash.map((value) => value * dpi) : [])
+    ctx.strokeRect(inset, inset, width - inset * 2, height - inset * 2)
+  }
+  ctx.restore()
+}
+
 export function renderCardSide(
   side: CardSide,
   options: PrintOptions,
@@ -325,6 +374,7 @@ export function renderCardSide(
   const theme = getTheme(options.theme)
   ctx.fillStyle = theme.paper
   ctx.fillRect(0, 0, canvas.width, canvas.height)
+  drawCanvasBorder(ctx, options, canvas.width, canvas.height, dpi)
   const layout = getCardLayout(options.mode, options.cardSize, Boolean(options.caption.trim()))
   const sideLayout =
     options.mode === 'together' ? layout.single : side === 'front' ? layout.front : layout.back
@@ -347,27 +397,17 @@ export async function canvasPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
 }
 
 export async function stillPngBlob(assets: PrintAssets): Promise<Blob> {
-  return canvasToBlob(assets.photo, 'image/png')
+  return withPngDpi(await canvasToBlob(assets.photo, 'image/png'), DPI)
 }
 
-export async function qrPngBlob(matrix: QrMatrix, pixelSize = 1024): Promise<Blob> {
+export async function qrPngBlob(matrix: QrMatrix, pixelSize = 1200): Promise<Blob> {
   const canvas = document.createElement('canvas')
   canvas.width = pixelSize
   canvas.height = pixelSize
   const ctx = canvas.getContext('2d')!
   const image = new ImageData(new Uint8ClampedArray(rasterizeQr(matrix, pixelSize)), pixelSize, pixelSize)
   ctx.putImageData(image, 0, 0)
-  return canvasToBlob(canvas, 'image/png')
-}
-
-export async function qrSvgText(url: string): Promise<string> {
-  return QRCode.toString(url, {
-    type: 'svg',
-    errorCorrectionLevel: QR_ERROR_CORRECTION,
-    margin: 4,
-    width: 1024,
-    color: { dark: '#000000ff', light: '#ffffffff' },
-  })
+  return withPngDpi(await canvasToBlob(canvas, 'image/png'), DPI)
 }
 
 export function downloadBlob(blob: Blob, filename: string) {
@@ -379,324 +419,4 @@ export function downloadBlob(blob: Blob, filename: string) {
   link.click()
   link.remove()
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-}
-
-function hexColor(hex: string) {
-  const value = hex.replace('#', '')
-  const full =
-    value.length === 3
-      ? value
-          .split('')
-          .map((c) => c + c)
-          .join('')
-      : value
-  return rgb(
-    parseInt(full.slice(0, 2), 16) / 255,
-    parseInt(full.slice(2, 4), 16) / 255,
-    parseInt(full.slice(4, 6), 16) / 255,
-  )
-}
-
-type PdfFrame = { page: PDFPage; pageH: number; offset: number }
-
-type PdfAssets = {
-  serifBold: PDFFont
-  sans: PDFFont
-  sansBold: PDFFont
-  photo: PDFImage
-}
-
-type PdfContext = PdfFrame &
-  PdfAssets & {
-    assets: PrintAssets
-    options: PrintOptions
-  }
-
-function pdfX(frame: PdfFrame, x: number) {
-  return (frame.offset + x) * 72
-}
-function pdfY(frame: PdfFrame, y: number) {
-  return frame.pageH - (frame.offset + y) * 72
-}
-
-function pdfRect(frame: PdfFrame, rect: Rect, color: ReturnType<typeof rgb>) {
-  frame.page.drawRectangle({
-    x: pdfX(frame, rect.x),
-    y: pdfY(frame, rect.y + rect.h),
-    width: rect.w * 72,
-    height: rect.h * 72,
-    color,
-  })
-}
-
-function wrapPdfText(
-  font: PDFFont,
-  text: string,
-  maxWidth: number,
-  size: number,
-  maxLines: number,
-): string[] {
-  return wrapText(text, maxWidth, maxLines, (value) => font.widthOfTextAtSize(value, size))
-}
-
-function drawPdfText(
-  frame: PdfFrame,
-  text: string,
-  rect: Rect,
-  font: PDFFont,
-  sizeIn: number,
-  color: ReturnType<typeof rgb>,
-  align: 'left' | 'center',
-  lineHeightFactor: number,
-  maxLines: number,
-) {
-  if (!text.trim()) return
-  const size = sizeIn * 72
-  const lines = wrapPdfText(font, text, rect.w * 72, size, maxLines)
-  const lineHeight = size * lineHeightFactor
-  const totalH = lines.length * lineHeight - (lineHeight - size)
-  const startY = rect.y + Math.max(0, (rect.h - totalH / 72) / 2)
-  lines.forEach((line, index) => {
-    const width = font.widthOfTextAtSize(line, size)
-    const x = align === 'center' ? rect.x + (rect.w - width / 72) / 2 : rect.x
-    frame.page.drawText(line, {
-      x: pdfX(frame, x),
-      y: pdfY(frame, startY + sizeIn + index * (lineHeight / 72)),
-      size,
-      font,
-      color,
-    })
-  })
-}
-
-function drawPdfQr(frame: PdfFrame, matrix: QrMatrix, rect: Rect) {
-  pdfRect(frame, rect, rgb(1, 1, 1))
-  const total = matrix.size + 8
-  const module = rect.w / total
-  for (let my = 0; my < matrix.size; my++) {
-    for (let mx = 0; mx < matrix.size; mx++) {
-      if (matrix.data[my * matrix.size + mx] !== 1) continue
-      const x = rect.x + (mx + 4) * module
-      const y = rect.y + (my + 4) * module
-      frame.page.drawRectangle({
-        x: pdfX(frame, x),
-        y: pdfY(frame, y + module),
-        width: module * 72,
-        height: module * 72,
-        color: rgb(0, 0, 0),
-      })
-    }
-  }
-}
-
-function drawPdfSide(ctx: PdfContext, side: SideLayout) {
-  const theme = getTheme(ctx.options.theme)
-  const ink = hexColor(theme.ink)
-  const muted = hexColor(theme.muted)
-  if (side.photo) {
-    const r = side.photo
-    ctx.page.drawImage(ctx.photo, {
-      x: pdfX(ctx, r.x),
-      y: pdfY(ctx, r.y + r.h),
-      width: r.w * 72,
-      height: r.h * 72,
-    })
-    ctx.page.drawRectangle({
-      x: pdfX(ctx, r.x),
-      y: pdfY(ctx, r.y + r.h),
-      width: r.w * 72,
-      height: r.h * 72,
-      borderColor: ink,
-      borderWidth: 0.035 * 72,
-      borderOpacity: 0.32,
-    })
-  }
-  if (side.qr) drawPdfQr(ctx, ctx.assets.qr, side.qr)
-  if (side.caption && ctx.options.caption.trim()) {
-    const isFront = ctx.options.mode === 'front_back' && Boolean(side.qr) && !side.photo
-    drawPdfText(
-      ctx,
-      ctx.options.caption,
-      side.caption,
-      ctx.serifBold,
-      isFront ? 0.2 : 0.16,
-      ink,
-      isFront ? 'center' : 'left',
-      1.18,
-      2,
-    )
-  }
-  if (side.instruction) {
-    drawPdfText(
-      ctx,
-      INSTRUCTION_TEXT,
-      side.instruction,
-      ctx.sansBold,
-      0.1,
-      muted,
-      ctx.options.mode === 'front_back' ? 'center' : 'left',
-      1.2,
-      2,
-    )
-  }
-}
-
-function drawCropMarks(frame: PdfFrame, width: number, height: number) {
-  // Trim edges and mark positions in PDF points from the top-left of the page.
-  const x0 = frame.offset * 72
-  const y0 = frame.offset * 72
-  const x1 = (frame.offset + width) * 72
-  const y1 = (frame.offset + height) * 72
-  const gap = (BLEED + MARK_GAP) * 72
-  const len = MARK_LEN * 72
-  const line = (ax: number, ay: number, bx: number, by: number) => {
-    frame.page.drawLine({
-      start: { x: ax, y: frame.pageH - ay },
-      end: { x: bx, y: frame.pageH - by },
-      thickness: 0.5,
-      color: rgb(0, 0, 0),
-    })
-  }
-  for (const x of [x0, x1]) {
-    for (const [y, dir] of [
-      [y0, -1],
-      [y1, 1],
-    ] as const) {
-      line(x, y + dir * gap, x, y + dir * (gap + len))
-    }
-  }
-  for (const y of [y0, y1]) {
-    for (const [x, dir] of [
-      [x0, -1],
-      [x1, 1],
-    ] as const) {
-      line(x + dir * gap, y, x + dir * (gap + len), y)
-    }
-  }
-}
-
-async function embedPdfAssets(doc: PDFDocument, assets: PrintAssets): Promise<PdfAssets> {
-  const [serifBold, sans, sansBold, photo] = await Promise.all([
-    doc.embedFont(StandardFonts.TimesRomanBold),
-    doc.embedFont(StandardFonts.Helvetica),
-    doc.embedFont(StandardFonts.HelveticaBold),
-    doc.embedJpg(assets.photoJpeg),
-  ])
-  return { serifBold, sans, sansBold, photo }
-}
-
-function makePdfContext(
-  doc: PDFDocument,
-  options: PrintOptions,
-  assets: PrintAssets,
-  pdfAssets: PdfAssets,
-  label: string,
-): PdfContext {
-  const { width, height } = getCardSize(options.cardSize)
-  const pageW = (width + 2 * BLEED + 2 * MARK_MARGIN) * 72
-  const pageH = (height + 2 * BLEED + 2 * MARK_MARGIN) * 72
-  const page = doc.addPage([pageW, pageH])
-  const theme = getTheme(options.theme)
-  const offset = BLEED + MARK_MARGIN
-  page.drawRectangle({
-    x: MARK_MARGIN * 72,
-    y: MARK_MARGIN * 72,
-    width: (width + 2 * BLEED) * 72,
-    height: (height + 2 * BLEED) * 72,
-    color: hexColor(theme.paper),
-  })
-  const frame: PdfFrame = { page, pageH, offset }
-  page.drawText(label, {
-    x: pdfX(frame, offset),
-    y: pageH - 0.1 * 72,
-    size: 6.5,
-    font: pdfAssets.sans,
-    color: rgb(0, 0, 0),
-  })
-  drawCropMarks(frame, width, height)
-  return { ...frame, ...pdfAssets, assets, options }
-}
-
-export async function buildPrintPdf(options: PrintOptions, assets: PrintAssets): Promise<Uint8Array> {
-  const doc = await PDFDocument.create()
-  doc.setTitle('Stillplay print')
-  doc.setCreator('Stillplay')
-  const pdfAssets = await embedPdfAssets(doc, assets)
-  const layout = getCardLayout(options.mode, options.cardSize, Boolean(options.caption.trim()))
-  if (options.mode === 'together') {
-    const ctx = makePdfContext(doc, options, assets, pdfAssets, 'PRINT AT 100% · CUT ON MARKS')
-    if (layout.single) drawPdfSide(ctx, layout.single)
-  } else {
-    const front = makePdfContext(doc, options, assets, pdfAssets, 'FRONT · PRINT AT 100%')
-    if (layout.front) drawPdfSide(front, layout.front)
-    const back = makePdfContext(doc, options, assets, pdfAssets, 'BACK · FLIP ON LONG EDGE')
-    if (layout.back) drawPdfSide(back, layout.back)
-  }
-  return doc.save()
-}
-
-export async function buildTestSheetPdf(options: PrintOptions): Promise<Uint8Array> {
-  const doc = await PDFDocument.create()
-  doc.setTitle('Stillplay alignment test')
-  doc.setCreator('Stillplay')
-  const { width, height } = getCardSize(options.cardSize)
-  const pageW = (width + 2 * BLEED + 2 * MARK_MARGIN) * 72
-  const pageH = (height + 2 * BLEED + 2 * MARK_MARGIN) * 72
-  const offset = BLEED + MARK_MARGIN
-  const theme = getTheme(options.theme)
-  const [sans, sansBold] = await Promise.all([
-    doc.embedFont(StandardFonts.Helvetica),
-    doc.embedFont(StandardFonts.HelveticaBold),
-  ])
-  const labels = ['FRONT', 'BACK']
-  for (const label of labels) {
-    const page = doc.addPage([pageW, pageH])
-    page.drawRectangle({
-      x: MARK_MARGIN * 72,
-      y: MARK_MARGIN * 72,
-      width: (width + 2 * BLEED) * 72,
-      height: (height + 2 * BLEED) * 72,
-      color: hexColor(theme.paper),
-    })
-    const frame: PdfFrame = { page, pageH, offset }
-    const cx = offset + width / 2
-    const cy = offset + height / 2
-    const ink = hexColor(theme.ink)
-    page.drawLine({
-      start: { x: pdfX(frame, offset + 0.45), y: pdfY(frame, cy) },
-      end: { x: pdfX(frame, offset + width - 0.45), y: pdfY(frame, cy) },
-      thickness: 0.8,
-      color: ink,
-    })
-    page.drawLine({
-      start: { x: pdfX(frame, cx), y: pdfY(frame, offset + 0.45) },
-      end: { x: pdfX(frame, cx), y: pdfY(frame, offset + height - 0.45) },
-      thickness: 0.8,
-      color: ink,
-    })
-    page.drawCircle({
-      x: pdfX(frame, cx),
-      y: pdfY(frame, cy),
-      size: 0.35 * 72,
-      borderColor: ink,
-      borderWidth: 0.8,
-    })
-    const labelWidth = sansBold.widthOfTextAtSize(label, 12)
-    page.drawText(label, {
-      x: pdfX(frame, cx) - labelWidth / 2,
-      y: pdfY(frame, cy - 0.55),
-      size: 12,
-      font: sansBold,
-      color: ink,
-    })
-    page.drawText('Print double-sided at 100%. Hold the pages to light. The crosses must overlap.', {
-      x: pdfX(frame, offset),
-      y: pageH - 0.1 * 72,
-      size: 6.5,
-      font: sans,
-      color: rgb(0, 0, 0),
-    })
-    drawCropMarks(frame, width, height)
-  }
-  return doc.save()
 }

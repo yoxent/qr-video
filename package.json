@@ -8,7 +8,8 @@
     "build": "vite build && node scripts/postbuild.mjs && bun run build:api",
     "build:api": "bun build src/worker/vercel-entry.ts --target=node --format=esm --packages=external --outfile=api/index.js",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.worker.json",
-    "test": "bun test"
+    "test": "bun test --timeout=20000",
+    "test:billing": "bun test tests/billing.test.ts --timeout=20000"
   },
   "dependencies": {
     "@8thwall/engine": "0.1.0",
@@ -16,7 +17,6 @@
     "@vercel/functions": "^4.0.4",
     "better-auth": "1.7.30",
     "hono": "^4.13.0",
-    "pdf-lib": "1.17.1",
     "pg": "^8.23.1",
     "qrcode": "1.5.4",
     "react": "^19.2.0",

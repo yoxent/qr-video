@@ -5,14 +5,17 @@ import { readFileSync } from 'node:fs'
 import { PNG } from 'pngjs'
 import { DEMO_EXPERIENCE, DEMO_TARGET, DEMO_VIDEO } from '../src/shared/demo'
 import { CARD_SIZES, getCardLayout, getPhotoAspect } from '../src/shared/layout'
+import { cardQrUrl, hasLiveQr } from '../src/shared/links'
+import { muxThumbnailUrl } from '../src/shared/mux-image'
 import { makeQrMatrix, rasterizeQr } from '../src/shared/qr'
-import { analyzeLuminance } from '../src/shared/trackability'
+import { analyzeLuminance, bestFrames, sampleFrameTimes } from '../src/shared/trackability'
 import type { Experience, PublicExperience, TargetQuality } from '../src/shared/types'
 import { buildTargetJson, createApp } from '../src/worker/app'
-import { currentUser, type Env } from '../src/worker/auth'
+import { appOrigin, currentUser, type Env } from '../src/worker/auth'
 import { d1Database, type ExperienceRow } from '../src/worker/db'
 import { r2Files } from '../src/worker/files'
 import { verifyMuxWebhook } from '../src/worker/mux'
+import { testBilling } from '../src/worker/billing'
 
 const runtime = new Miniflare({
   workers: [
@@ -46,6 +49,7 @@ beforeAll(async () => {
   env = {
     DB: d1Database(db as unknown as D1Database),
     FILES: r2Files(files as unknown as R2Bucket),
+    BILLING: testBilling,
     APP_ORIGIN: 'https://app.example.test',
     ASSETS: {
       fetch: async () => new Response('public page'),
@@ -97,10 +101,17 @@ const jpegDataUrl = `data:image/jpeg;base64,${Buffer.from(jpegBytes).toString('b
 const crop = { left: 0, top: 0, width: 300, height: 400, originalWidth: 300, originalHeight: 400 }
 const goodQuality: TargetQuality = { level: 'good', score: 82, reasons: [] }
 
-async function createExperience(user = 'alice'): Promise<Experience> {
+async function createExperience(user = 'alice', paid = true): Promise<Experience> {
   const response = await call('/api/experiences', user, 'POST', {})
   expect(response.status).toBe(201)
-  return ((await response.json()) as { experience: Experience }).experience
+  const experience = ((await response.json()) as { experience: Experience }).experience
+  if (!paid) return experience
+  const checkout = await call(`/api/experiences/${experience.id}/checkout`, user, 'POST')
+  expect(checkout.status).toBe(200)
+  const body = (await checkout.json()) as { paid: boolean; experience?: Experience }
+  expect(body.paid).toBe(true)
+  expect(body.experience?.payment.status).toBe('paid')
+  return body.experience!
 }
 
 test('unauthenticated data routes refuse access and public assets remain public', async () => {
@@ -147,11 +158,15 @@ test('create, edit and delete are isolated by the authenticated owner', async ()
   expect(created.title).toBe('Untitled project')
   expect(created.status).toBe('draft')
 
+  expect(created.layout).toMatchObject({ borderStyle: 'none', borderColor: 'ink' })
+
   const updated = await call(`/api/experiences/${created.id}`, 'alice', 'PATCH', {
     title: '  Summer card  ',
     mode: 'front_back',
     cardSize: '5x7',
     theme: 'forest',
+    borderStyle: 'double',
+    borderColor: 'clay',
     caption: '  Hello  ',
     fitMode: 'fit',
   })
@@ -163,6 +178,8 @@ test('create, edit and delete are isolated by the authenticated owner', async ()
       mode: 'front_back',
       cardSize: '5x7',
       theme: 'forest',
+      borderStyle: 'double',
+      borderColor: 'clay',
       caption: 'Hello',
       fitMode: 'fit',
     },
@@ -213,6 +230,8 @@ test('rejects foreign origins, malformed input, invalid fields and oversized bod
     { mode: 'landscape' },
     { cardSize: 'letter' },
     { theme: 'neon' },
+    { borderStyle: 'thick' },
+    { borderColor: 'gold' },
     { caption: 'x'.repeat(61) },
     { fitMode: 'stretch' },
     { title: 'ok', owner_sub: 'bob' },
@@ -260,6 +279,30 @@ test('rejects foreign origins, malformed input, invalid fields and oversized bod
   expect(await currentUser(new Request('http://localhost:5000/'), {} as Env)).toMatchObject({
     id: 'local-preview',
   })
+})
+
+test('local preview uses the loopback origin while hosted and Postgres targets use APP_ORIGIN', () => {
+  const hostedEnv = { APP_ORIGIN: 'https://app.example.test' } as Env
+  const postgresEnv = { ...hostedEnv, POSTGRES: true } as Env
+
+  expect(
+    appOrigin(new Request('http://127.0.0.1:5173/api/experiences'), hostedEnv),
+  ).toBe('http://127.0.0.1:5173')
+  expect(appOrigin(new Request('http://localhost:5000/api/experiences'), {} as Env)).toBe(
+    'http://localhost:5000',
+  )
+  expect(
+    appOrigin(new Request('https://app.example.test/api/experiences'), hostedEnv),
+  ).toBe('https://app.example.test')
+  expect(
+    appOrigin(new Request('http://127.0.0.1:5173/api/experiences'), postgresEnv),
+  ).toBe('https://app.example.test')
+  expect(
+    appOrigin(new Request('https://app.example.test/api/experiences'), postgresEnv),
+  ).toBe('https://app.example.test')
+  expect(
+    appOrigin(new Request('https://app.example.test/api/experiences'), {} as Env),
+  ).toBeNull()
 })
 
 test('photo, target, publish, disable and public playback flow', async () => {
@@ -433,6 +476,183 @@ test('photo, target, publish, disable and public playback flow', async () => {
 
   expect((await call(`/api/experiences/${id}`, 'alice', 'DELETE')).status).toBe(200)
   expect((await call(`/api/public/experiences/${slug}`)).status).toBe(404)
+})
+
+test('private preview link shows an unpublished card and stays separate from the public link', async () => {
+  const created = await createExperience('alice')
+  const id = created.id
+  expect(created.previewUrl).toMatch(/^https:\/\/app\.example\.test\/e\/preview\/[A-Za-z0-9]{16}$/)
+  const token = created.previewUrl!.split('/').pop()!
+
+  // Preview needs a ready video and a saved photo window.
+  expect((await call(`/api/public/preview/${token}`)).status).toBe(404)
+  expect((await call(`/api/public/preview/${token}/target.jpg`)).status).toBe(404)
+  await call(`/api/experiences/${id}/demo-video`, 'alice', 'POST')
+  await call(`/api/experiences/${id}/source`, 'alice', 'POST', {
+    kind: 'image',
+    dataUrl: jpegDataUrl,
+  })
+  expect((await call(`/api/public/preview/${token}`)).status).toBe(404)
+  await call(`/api/experiences/${id}/target`, 'alice', 'PUT', {
+    crop,
+    quality: goodQuality,
+    luminanceDataUrl: jpegDataUrl,
+  })
+
+  const draftRow = await env.DB!.first<{ status: string; slug: string | null }>(
+    'SELECT status, slug FROM experiences WHERE id = ?',
+    [id],
+  )
+  expect(draftRow).toEqual({ status: 'draft', slug: null })
+
+  const preview = await call(`/api/public/preview/${token}`)
+  expect(preview.status).toBe(200)
+  expect(preview.headers.get('Cache-Control')).toBe('private, no-store')
+  const previewBody = (await preview.json()) as { experience: PublicExperience }
+  expect(previewBody.experience).toMatchObject({
+    title: 'Untitled project',
+    mp4Url: '/demo/demo.mp4',
+    fitMode: 'fill',
+  })
+  expect(previewBody.experience.target.imagePath).toBe(
+    `https://app.example.test/api/public/preview/${token}/target.jpg`,
+  )
+  const previewTarget = await call(`/api/public/preview/${token}/target.jpg`)
+  expect(previewTarget.status).toBe(200)
+  expect(previewTarget.headers.get('Cache-Control')).toBe('private, no-store')
+  expect(previewTarget.headers.get('Access-Control-Allow-Origin')).toBe('*')
+  expect(new Uint8Array(await previewTarget.arrayBuffer())).toEqual(jpegBytes)
+
+  // Bad tokens fail, and the preview address serves the AR page shell.
+  expect((await call('/api/public/preview/unknown')).status).toBe(404)
+  expect((await call('/api/public/preview/unknown/target.jpg')).status).toBe(404)
+  const shell = await call(`/e/preview/${token}`)
+  expect(shell.status).toBe(200)
+  expect(shell.headers.get('X-Robots-Tag')).toBe('noindex, nofollow')
+
+  // Publishing and disabling do not change the preview link.
+  const published = await call(`/api/experiences/${id}/publish`, 'alice', 'POST')
+  const publishedBody = (await published.json()) as { experience: Experience }
+  expect(publishedBody.experience.previewUrl).toBe(created.previewUrl)
+  const slug = publishedBody.experience.slug!
+  expect((await call(`/api/public/experiences/${slug}`)).status).toBe(200)
+  await call(`/api/experiences/${id}/disable`, 'alice', 'POST')
+  expect((await call(`/api/public/experiences/${slug}`)).status).toBe(404)
+  expect((await call(`/api/public/preview/${token}`)).status).toBe(200)
+
+  // A new photo clears the photo window, so the preview is unavailable until it is saved again.
+  await call(`/api/experiences/${id}/source`, 'alice', 'POST', {
+    kind: 'image',
+    dataUrl: jpegDataUrl,
+  })
+  expect((await call(`/api/public/preview/${token}`)).status).toBe(404)
+
+  // Older projects without a token can create one on demand, and the call is repeatable.
+  await env.DB!.run('UPDATE experiences SET preview_token = NULL WHERE id = ?', [id])
+  expect((await call(`/api/experiences/${id}/preview-link`, 'bob', 'POST')).status).toBe(404)
+  expect(
+    (
+      await call(
+        `/api/experiences/${id}/preview-link`,
+        'alice',
+        'POST',
+        undefined,
+        'https://foreign.example',
+      )
+    ).status,
+  ).toBe(403)
+  const createdLink = await call(`/api/experiences/${id}/preview-link`, 'alice', 'POST')
+  expect(createdLink.status).toBe(200)
+  const linkBody = (await createdLink.json()) as { experience: Experience }
+  expect(linkBody.experience.previewUrl).toMatch(
+    /^https:\/\/app\.example\.test\/e\/preview\/[A-Za-z0-9]{16}$/,
+  )
+  expect(linkBody.experience.previewUrl).not.toBe(created.previewUrl)
+  const again = await call(`/api/experiences/${id}/preview-link`, 'alice', 'POST')
+  expect(((await again.json()) as { experience: Experience }).experience.previewUrl).toBe(
+    linkBody.experience.previewUrl,
+  )
+  expect((await call(`/api/public/preview/${token}`)).status).toBe(404)
+
+  const currentToken = linkBody.experience.previewUrl!.split('/').pop()!
+  expect(
+    (
+      await call(`/api/experiences/${id}/target`, 'alice', 'PUT', {
+        crop,
+        quality: goodQuality,
+        luminanceDataUrl: jpegDataUrl,
+      })
+    ).status,
+  ).toBe(200)
+  expect((await call(`/api/public/preview/${currentToken}`)).status).toBe(200)
+
+  // Replacing the link gives a new token, and the old link fails at once.
+  expect(
+    (await call(`/api/experiences/${id}/preview-link`, 'bob', 'POST', { renew: true })).status,
+  ).toBe(404)
+  expect(
+    (
+      await call(
+        `/api/experiences/${id}/preview-link`,
+        'alice',
+        'POST',
+        { renew: true },
+        'https://foreign.example',
+      )
+    ).status,
+  ).toBe(403)
+  const sameLink = await call(`/api/experiences/${id}/preview-link`, 'alice', 'POST', {
+    renew: false,
+  })
+  expect(((await sameLink.json()) as { experience: Experience }).experience.previewUrl).toBe(
+    linkBody.experience.previewUrl,
+  )
+  const replaced = await call(`/api/experiences/${id}/preview-link`, 'alice', 'POST', {
+    renew: true,
+  })
+  expect(replaced.status).toBe(200)
+  const replacedBody = (await replaced.json()) as { experience: Experience }
+  expect(replacedBody.experience.previewUrl).toMatch(
+    /^https:\/\/app\.example\.test\/e\/preview\/[A-Za-z0-9]{16}$/,
+  )
+  expect(replacedBody.experience.previewUrl).not.toBe(linkBody.experience.previewUrl)
+  const replacedToken = replacedBody.experience.previewUrl!.split('/').pop()!
+  expect((await call(`/api/public/preview/${currentToken}`)).status).toBe(404)
+  expect((await call(`/api/public/preview/${currentToken}/target.jpg`)).status).toBe(404)
+  expect((await call(`/api/public/preview/${replacedToken}`)).status).toBe(200)
+  expect((await call(`/api/public/preview/${replacedToken}/target.jpg`)).status).toBe(200)
+
+  // Turning off the link removes it; the old link fails and the owner can make a new one.
+  expect((await call(`/api/experiences/${id}/preview-link`, 'bob', 'DELETE')).status).toBe(404)
+  expect(
+    (
+      await call(
+        `/api/experiences/${id}/preview-link`,
+        'alice',
+        'DELETE',
+        undefined,
+        'https://foreign.example',
+      )
+    ).status,
+  ).toBe(403)
+  const turnedOff = await call(`/api/experiences/${id}/preview-link`, 'alice', 'DELETE')
+  expect(turnedOff.status).toBe(200)
+  expect(((await turnedOff.json()) as { experience: Experience }).experience.previewUrl).toBeNull()
+  expect((await call(`/api/public/preview/${replacedToken}`)).status).toBe(404)
+  expect((await call(`/api/public/preview/${replacedToken}/target.jpg`)).status).toBe(404)
+  // Turning off a link that is already off is harmless.
+  expect((await call(`/api/experiences/${id}/preview-link`, 'alice', 'DELETE')).status).toBe(200)
+  const recreated = await call(`/api/experiences/${id}/preview-link`, 'alice', 'POST')
+  expect(recreated.status).toBe(200)
+  const recreatedBody = (await recreated.json()) as { experience: Experience }
+  expect(recreatedBody.experience.previewUrl).toMatch(
+    /^https:\/\/app\.example\.test\/e\/preview\/[A-Za-z0-9]{16}$/,
+  )
+  expect(recreatedBody.experience.previewUrl).not.toBe(replacedBody.experience.previewUrl)
+  const recreatedToken = recreatedBody.experience.previewUrl!.split('/').pop()!
+  expect((await call(`/api/public/preview/${recreatedToken}`)).status).toBe(200)
+
+  expect((await call(`/api/experiences/${id}`, 'alice', 'DELETE')).status).toBe(200)
 })
 
 test('Mux upload, frame picking, MP4 selection, and overlong and low-resolution rejection work with mocked Mux', async () => {
@@ -621,6 +841,98 @@ test('Mux upload, frame picking, MP4 selection, and overlong and low-resolution 
   }
 })
 
+test('deleting a project removes its Mux asset and keeps the local row when cleanup fails', async () => {
+  const muxEnv: Env = {
+    ...env,
+    MUX_TOKEN_ID: 'test-token-id',
+    MUX_TOKEN_SECRET: 'test-token-secret',
+  }
+  const originalFetch = globalThis.fetch
+  const calls: string[] = []
+  let assetMode: 'ok' | 'fail' | 'missing' = 'ok'
+  let uploadCancelled = false
+  const json = (data: unknown) =>
+    new Response(JSON.stringify({ data }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const method =
+      init?.method || (typeof input === 'object' && 'method' in input ? input.method : 'GET')
+    calls.push(`${method} ${url}`)
+    if (url === 'https://api.mux.com/video/v1/assets/asset-del' && method === 'DELETE') {
+      if (assetMode === 'fail') {
+        return new Response(JSON.stringify({ error: { messages: ['Mux is unavailable.'] } }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (assetMode === 'missing') return new Response(null, { status: 404 })
+      return new Response(null, { status: 204 })
+    }
+    if (url === 'https://api.mux.com/video/v1/uploads/upload-wait' && method === 'GET') {
+      return json({
+        id: 'upload-wait',
+        status: uploadCancelled ? 'cancelled' : 'waiting',
+      })
+    }
+    if (url === 'https://api.mux.com/video/v1/uploads/upload-wait/cancel' && method === 'PUT') {
+      uploadCancelled = true
+      return json({ id: 'upload-wait', status: 'cancelled' })
+    }
+    throw new Error(`Unexpected fetch ${method} ${url}`)
+  }) as typeof fetch
+
+  try {
+    // A cleanup failure keeps the project so the owner can retry.
+    const failed = await createExperience('alice')
+    await env.DB!.run("UPDATE experiences SET video_provider = 'mux', mux_asset_id = 'asset-del' WHERE id = ?", [
+      failed.id,
+    ])
+    assetMode = 'fail'
+    const failedDelete = await callIn(muxEnv, `/api/experiences/${failed.id}`, 'alice', 'DELETE')
+    expect(failedDelete.status).toBe(502)
+    expect((await failedDelete.json()) as { error: string }).toMatchObject({
+      error: expect.stringContaining('not deleted'),
+    })
+    expect((await call(`/api/experiences/${failed.id}`, 'alice')).status).toBe(200)
+    expect(calls).toContain('DELETE https://api.mux.com/video/v1/assets/asset-del')
+
+    // A missing Mux asset counts as already deleted.
+    assetMode = 'missing'
+    const alreadyGone = await callIn(muxEnv, `/api/experiences/${failed.id}`, 'alice', 'DELETE')
+    expect(alreadyGone.status).toBe(200)
+    expect((await call(`/api/experiences/${failed.id}`, 'alice')).status).toBe(404)
+
+    // A normal delete removes the asset, then the local row.
+    assetMode = 'ok'
+    const normal = await createExperience('alice')
+    await env.DB!.run("UPDATE experiences SET video_provider = 'mux', mux_asset_id = 'asset-del' WHERE id = ?", [
+      normal.id,
+    ])
+    expect((await callIn(muxEnv, `/api/experiences/${normal.id}`, 'alice', 'DELETE')).status).toBe(
+      200,
+    )
+    expect((await call(`/api/experiences/${normal.id}`, 'alice')).status).toBe(404)
+
+    // An upload that has no asset yet is cancelled before the local row is removed.
+    uploadCancelled = false
+    const waiting = await createExperience('alice')
+    await env.DB!.run(
+      "UPDATE experiences SET video_provider = 'mux', mux_asset_id = NULL, mux_upload_id = 'upload-wait' WHERE id = ?",
+      [waiting.id],
+    )
+    expect((await callIn(muxEnv, `/api/experiences/${waiting.id}`, 'alice', 'DELETE')).status).toBe(
+      200,
+    )
+    expect(calls).toContain('PUT https://api.mux.com/video/v1/uploads/upload-wait/cancel')
+    expect((await call(`/api/experiences/${waiting.id}`, 'alice')).status).toBe(404)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
 test('Mux webhook signatures are verified and bad signatures are refused', async () => {
   const secret = 'test-webhook-secret'
   const rawBody = JSON.stringify({ type: 'video.asset.ready', data: { id: 'asset-1' } })
@@ -702,6 +1014,16 @@ test('public links, target URLs, and QR payloads follow APP_ORIGIN only, includi
   expect(createdResponse.status).toBe(201)
   const created = ((await createdResponse.json()) as { experience: Experience }).experience
   const id = created.id
+  const checkout = await callIn(
+    firstEnv,
+    `/api/experiences/${id}/checkout`,
+    owner,
+    'POST',
+    undefined,
+    firstOrigin,
+  )
+  expect(checkout.status).toBe(200)
+  expect(((await checkout.json()) as { paid: boolean }).paid).toBe(true)
   expect(
     (
       await callIn(firstEnv, `/api/experiences/${id}/demo-video`, owner, 'POST', undefined, firstOrigin)
@@ -821,6 +1143,77 @@ test('trackability blocks flat images, warns on weak ones and passes detailed on
   const result = analyzeLuminance(detailed, width, height)
   expect(result.level).toBe('good')
   expect(result.score).toBeGreaterThan(60)
+})
+
+test('draft cards use the preview QR and published cards use the public link', () => {
+  const base = {
+    slug: 'my-card',
+    previewUrl: 'https://app.example.test/e/preview/abcdefghijklmnop',
+    publicBaseUrl: 'https://app.example.test',
+  }
+  expect(cardQrUrl({ ...base, status: 'draft' })).toBe(base.previewUrl)
+  expect(cardQrUrl({ ...base, status: 'published' })).toBe(
+    'https://app.example.test/e/my-card',
+  )
+  expect(cardQrUrl({ ...base, status: 'disabled' })).toBe(
+    'https://app.example.test/e/my-card',
+  )
+  // Without a preview link, a draft falls back to the public link or a placeholder.
+  expect(cardQrUrl({ ...base, status: 'draft', previewUrl: null })).toBe(
+    'https://app.example.test/e/my-card',
+  )
+  expect(cardQrUrl({ ...base, status: 'draft', slug: null, previewUrl: null })).toBe(
+    'https://app.example.test/e/preview',
+  )
+})
+
+test('QR and card PNG downloads stay blocked until a draft has a live link', () => {
+  const previewUrl = 'https://app.example.test/e/preview/token'
+  expect(hasLiveQr({ status: 'draft', slug: null, previewUrl: null })).toBe(false)
+  expect(hasLiveQr({ status: 'draft', slug: 'my-card', previewUrl: null })).toBe(false)
+  expect(hasLiveQr({ status: 'draft', slug: null, previewUrl })).toBe(true)
+  expect(hasLiveQr({ status: 'published', slug: 'my-card', previewUrl: null })).toBe(true)
+  expect(hasLiveQr({ status: 'published', slug: null, previewUrl })).toBe(false)
+  expect(hasLiveQr({ status: 'disabled', slug: 'my-card', previewUrl })).toBe(false)
+})
+
+test('Mux thumbnail URLs keep the video aspect ratio at the requested time', () => {
+  expect(muxThumbnailUrl({ playbackId: 'play-1', time: 13.6, width: 960 })).toBe(
+    'https://image.mux.com/play-1/thumbnail.jpg?time=13.6&width=960&fit_mode=preserve',
+  )
+  expect(
+    muxThumbnailUrl({
+      playbackId: 'play-2',
+      time: 2,
+      width: 1600,
+      imageBaseUrl: 'https://img.example.test',
+    }),
+  ).toBe('https://img.example.test/play-2/thumbnail.jpg?time=2&width=1600&fit_mode=preserve')
+})
+
+test('frame suggestions sample across the video and keep the highest scores', () => {
+  const times = sampleFrameTimes(21.2)
+  expect(times).toHaveLength(7)
+  expect(times[0]).toBeGreaterThan(0)
+  expect(times[times.length - 1]).toBeLessThan(21.2)
+  expect([...times].sort((a, b) => a - b)).toEqual(times)
+  for (const time of times) expect(Math.abs(time / 0.05 - Math.round(time / 0.05))).toBeLessThan(1e-6)
+  expect(sampleFrameTimes(0)).toEqual([])
+  expect(sampleFrameTimes(-5)).toEqual([])
+  expect(sampleFrameTimes(Number.NaN)).toEqual([])
+  const short = sampleFrameTimes(0.3)
+  expect(new Set(short).size).toBe(short.length)
+  expect(Math.max(...short)).toBeLessThanOrEqual(0.25)
+
+  const frames = [
+    { time: 1, quality: { level: 'weak' as const, score: 40, reasons: [] } },
+    { time: 2, quality: { level: 'good' as const, score: 82, reasons: [] } },
+    { time: 3, quality: { level: 'good' as const, score: 91, reasons: [] } },
+    { time: 4, quality: { level: 'good' as const, score: 82, reasons: [] } },
+  ]
+  expect(bestFrames(frames).map((frame) => frame.time)).toEqual([3, 2, 4])
+  expect(bestFrames(frames, 1).map((frame) => frame.time)).toEqual([3])
+  expect(bestFrames([])).toEqual([])
 })
 
 test('every card layout keeps the photo window at the card aspect inside the card margins', () => {

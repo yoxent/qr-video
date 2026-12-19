@@ -5,7 +5,6 @@ type MuxEnv = Pick<Env, 'MUX_TOKEN_ID' | 'MUX_TOKEN_SECRET'>
 
 const MAX_VIDEO_SECONDS = 180
 const MIN_VIDEO_SHORT_SIDE = 720
-export const MUX_IMAGE_BASE = 'https://image.mux.com'
 const MUX_API_BASE = 'https://api.mux.com'
 const MUX_STREAM_BASE = 'https://stream.mux.com'
 
@@ -36,6 +35,15 @@ type MuxAsset = {
   errors?: { messages?: string[] }
 }
 
+export class MuxApiError extends Error {
+  status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
+}
+
 export function muxConfigured(env: MuxEnv): boolean {
   return Boolean(env.MUX_TOKEN_ID && env.MUX_TOKEN_SECRET)
 }
@@ -62,7 +70,7 @@ async function muxRequest<T>(
     | null
   if (!response.ok) {
     const message = body?.error?.messages?.join(' ') || `Mux returned ${response.status}.`
-    throw new Error(message)
+    throw new MuxApiError(message, response.status)
   }
   return body?.data as T
 }
@@ -96,15 +104,85 @@ async function getMuxAsset(env: MuxEnv, assetId: string): Promise<MuxAsset> {
   return muxRequest<MuxAsset>(env, `/video/v1/assets/${encodeURIComponent(assetId)}`)
 }
 
+function isNotFound(error: unknown): boolean {
+  return error instanceof MuxApiError && error.status === 404
+}
+
+/**
+ * Delete a Mux asset. A missing asset is treated as already deleted. Any other
+ * failure throws so callers do not report success while the asset still exists.
+ */
 export async function deleteMuxAsset(env: MuxEnv, assetId: string): Promise<void> {
-  if (!muxConfigured(env)) return
+  if (!muxConfigured(env)) throw new Error('Mux is not configured.')
   try {
     await muxRequest(env, `/video/v1/assets/${encodeURIComponent(assetId)}`, {
       method: 'DELETE',
     })
-  } catch {
-    // Deleting the local record must still work if Mux is unavailable.
+  } catch (error) {
+    if (isNotFound(error)) return
+    throw error
   }
+}
+
+const FINISHED_UPLOAD_STATES = ['errored', 'cancelled', 'timed_out']
+
+/** Delete the upload's asset if it has one. True means nothing is left to clean up. */
+async function settleUpload(env: MuxEnv, upload: MuxUpload): Promise<boolean> {
+  if (upload.asset_id) {
+    await deleteMuxAsset(env, upload.asset_id)
+    return true
+  }
+  return FINISHED_UPLOAD_STATES.includes(upload.status ?? '')
+}
+
+/**
+ * Remove the Mux data behind a project. A finished asset is deleted. An upload
+ * that has not made an asset yet is cancelled, then checked again in case it
+ * finished while the cancel was on its way. Throws when cleanup did not finish.
+ */
+export async function deleteMuxVideo(
+  env: MuxEnv,
+  video: { assetId?: string | null; uploadId?: string | null },
+): Promise<void> {
+  const { assetId, uploadId } = video
+  if (assetId) {
+    await deleteMuxAsset(env, assetId)
+    return
+  }
+  if (!uploadId) return
+  let upload: MuxUpload
+  try {
+    upload = await getMuxUpload(env, uploadId)
+  } catch (error) {
+    if (isNotFound(error)) return
+    throw error
+  }
+  if (await settleUpload(env, upload)) return
+  if (upload.status !== 'waiting') {
+    throw new Error('Mux did not report a finished upload state.')
+  }
+  let cancelError: unknown = null
+  try {
+    await muxRequest(env, `/video/v1/uploads/${encodeURIComponent(uploadId)}/cancel`, {
+      method: 'PUT',
+    })
+  } catch (error) {
+    if (!isNotFound(error)) cancelError = error
+  }
+  // Check again: the upload may have finished and made an asset while cancel ran.
+  let after: MuxUpload | null = null
+  try {
+    after = await getMuxUpload(env, uploadId)
+  } catch (error) {
+    if (!isNotFound(error)) throw error
+  }
+  if (!after) return
+  if (await settleUpload(env, after)) return
+  if (after.status === 'asset_created') {
+    throw new Error('Could not find the Mux asset for this upload.')
+  }
+  if (cancelError) throw cancelError
+  throw new Error('Mux did not cancel the upload.')
 }
 
 function pickMp4Url(asset: MuxAsset, playbackId: string | null, streamBase: string): {
@@ -192,7 +270,12 @@ export async function syncExperienceVideo(
 
   const duration = Number(asset.duration || 0)
   if (duration > MAX_VIDEO_SECONDS) {
-    await deleteMuxAsset(env, assetId)
+    try {
+      await deleteMuxAsset(env, assetId)
+    } catch {
+      // Keep the row as it is so the next status check tries the delete again.
+      return row
+    }
     await db.run(
       `UPDATE experiences
        SET video_status = 'rejected', video_error = ?, mux_asset_id = NULL,

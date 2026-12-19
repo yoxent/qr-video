@@ -144,6 +144,7 @@ test('signed-in non-owner gets user null on session and every owner route refuse
     ['/api/experiences/absent/source', 'POST'],
     ['/api/experiences/absent/target', 'PUT'],
     ['/api/experiences/absent/asset/source', 'GET'],
+    ['/api/experiences/absent/checkout', 'POST'],
     ['/api/experiences/absent/publish', 'POST'],
     ['/api/experiences/absent/disable', 'POST'],
   ]

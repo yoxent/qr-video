@@ -11,6 +11,14 @@ type WorkerEnv = {
   MUX_TOKEN_ID?: string
   MUX_TOKEN_SECRET?: string
   MUX_WEBHOOK_SECRET?: string
+  DODO_API_KEY?: string
+  DODO_PRODUCT_ID?: string
+  DODO_PASS_1M_PRODUCT_ID?: string
+  DODO_PASS_3M_PRODUCT_ID?: string
+  DODO_PASS_12M_PRODUCT_ID?: string
+  DODO_WEBHOOK_SECRET?: string
+  DODO_API_BASE_URL?: string
+  PAYWALL_ENABLED?: string
 }
 
 // Keep one adapter per binding so the schema cache stays warm across requests.
@@ -42,6 +50,14 @@ function toEnv(raw: WorkerEnv): Env {
     MUX_TOKEN_ID: raw.MUX_TOKEN_ID,
     MUX_TOKEN_SECRET: raw.MUX_TOKEN_SECRET,
     MUX_WEBHOOK_SECRET: raw.MUX_WEBHOOK_SECRET,
+    DODO_API_KEY: raw.DODO_API_KEY,
+    DODO_PRODUCT_ID: raw.DODO_PRODUCT_ID,
+    DODO_PASS_1M_PRODUCT_ID: raw.DODO_PASS_1M_PRODUCT_ID,
+    DODO_PASS_3M_PRODUCT_ID: raw.DODO_PASS_3M_PRODUCT_ID,
+    DODO_PASS_12M_PRODUCT_ID: raw.DODO_PASS_12M_PRODUCT_ID,
+    DODO_WEBHOOK_SECRET: raw.DODO_WEBHOOK_SECRET,
+    DODO_API_BASE_URL: raw.DODO_API_BASE_URL,
+    PAYWALL_ENABLED: raw.PAYWALL_ENABLED,
   }
 }
 

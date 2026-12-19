@@ -5,6 +5,13 @@ export type SessionUser = {
 }
 
 export type SessionMode = 'local' | 'google' | 'setup'
+export type BillingMode = 'dodo' | 'test' | 'off'
+export type PaymentStatus = 'unpaid' | 'paid'
+
+export type PassState = {
+  active: boolean
+  expiresAt: number | null
+}
 
 export type Session = {
   user: SessionUser | null
@@ -12,6 +19,9 @@ export type Session = {
   database: boolean
   storage: boolean
   mux: boolean
+  billing: BillingMode
+  paywall: boolean
+  pass: PassState
   publicBaseUrl: string
   imageBaseUrl: string
 }
@@ -27,6 +37,8 @@ export type VideoStatus =
 export type LayoutMode = 'together' | 'front_back'
 export type CardSizeId = '4x6' | '5x7' | 'a6' | '6x4' | '7x5' | 'a6l'
 export type ThemeId = 'cream' | 'white' | 'ink' | 'forest' | 'blush'
+export type BorderStyle = 'none' | 'hairline' | 'double' | 'dashed'
+export type BorderColor = 'ink' | 'forest' | 'clay' | 'slate'
 export type VideoFit = 'fill' | 'fit'
 export type TargetQualityLevel = 'good' | 'weak' | 'flat'
 
@@ -58,6 +70,7 @@ export type Experience = {
   status: ExperienceStatus
   slug: string | null
   publicUrl: string | null
+  previewUrl: string | null
   video: {
     status: VideoStatus
     error: string | null
@@ -86,8 +99,14 @@ export type Experience = {
     mode: LayoutMode
     cardSize: CardSizeId
     theme: ThemeId
+    borderStyle: BorderStyle
+    borderColor: BorderColor
     caption: string
     fitMode: VideoFit
+  }
+  payment: {
+    status: PaymentStatus
+    paidAt: number | null
   }
   createdAt: number
   updatedAt: number
@@ -128,4 +147,3 @@ export type PublicExperience = {
   theme: ThemeId
   target: ImageTargetData
 }
-
