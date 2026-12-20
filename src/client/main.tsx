@@ -1,7 +1,16 @@
 import { createAuthClient } from 'better-auth/react'
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { createRoot } from 'react-dom/client'
-import { cacheVideo, lookupLocalVideo } from '../browser/video-cache'
+import {
+  cacheVideo,
+  clearCachedVideos,
+  deleteCachedVideo,
+  isCacheableVideoUrl,
+  listCachedVideos,
+  loadLocalThumbnail,
+  lookupLocalVideo,
+  type CachedVideo,
+} from '../browser/video-cache'
 import { cropFromView } from '../shared/crop'
 import { DEMO_EXPERIENCE } from '../shared/demo'
 import {
@@ -42,6 +51,7 @@ import {
   type PrintAssets,
   type PrintOptions,
 } from './print'
+import { zipFiles } from './zip'
 import './style.css'
 
 const authClient = createAuthClient()
@@ -193,6 +203,44 @@ function formatDate(timestamp: number): string {
   return new Date(timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
 }
 
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes < 0) return 'Size unknown'
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function cachedVideoLabel(item: CachedVideo, current: Experience | null): string {
+  if (item.title) return item.title
+  if (current && item.videoUrl === current.video.mp4Url) return current.title || 'This project'
+  try {
+    const id = new URL(item.videoUrl).pathname.split('/').filter(Boolean)[0]
+    return id ? `Video ${id.slice(0, 8)}…` : 'Video'
+  } catch {
+    return 'Video'
+  }
+}
+
+// Small label for the Downloads step: where this project's video is served from.
+function videoSourceLabel(
+  video: Experience['video'],
+  hostingOn: boolean,
+): { text: string; hosted: boolean } | null {
+  if (video.provider === 'demo') {
+    return { text: 'This is the demo video. It plays from this site, not from Mux.', hosted: false }
+  }
+  if (video.provider !== 'mux' || video.status !== 'ready' || !video.mp4Url) return null
+  if (video.hosted) {
+    return { text: 'This video plays from your R2 copy.', hosted: true }
+  }
+  if (hostingOn) {
+    return {
+      text: 'This video still plays from Mux. The R2 copy is not ready yet.',
+      hosted: false,
+    }
+  }
+  return { text: 'This video plays from Mux. Copy to R2 is off.', hosted: false }
+}
+
 function probeVideo(file: File): Promise<{ duration: number; width: number; height: number }> {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file)
@@ -321,8 +369,9 @@ const QUALITY_SUMMARY_LABEL: Record<TargetQuality['level'], string> = {
   flat: 'Too flat',
 }
 
-// Score Mux thumbnails near the 1600px width used when a frame is picked.
-const MUX_SUGGESTION_WIDTH = 960
+// Scoring uses a 480 × 640 check, so a 480px Mux thumbnail is enough. It also
+// matches the slider preview width, so both share one cache entry.
+const MUX_SUGGESTION_WIDTH = 480
 
 function waitForVideoFrame(video: HTMLVideoElement, time: number): Promise<void> {
   const duration =
@@ -353,7 +402,7 @@ function loadAnalysisVideo(url: string): Promise<HTMLVideoElement> {
   return new Promise((resolve, reject) => {
     const video = document.createElement('video')
     // Allow pixel reads when the video is served from another origin, such as Mux.
-    video.crossOrigin = 'anonymous'
+    if (isCacheableVideoUrl(url)) video.crossOrigin = 'anonymous'
     video.muted = true
     video.playsInline = true
     video.preload = 'auto'
@@ -387,12 +436,16 @@ async function scoreMuxFrames(
 ): Promise<FrameSuggestion[]> {
   return Promise.all(
     times.map(async (time) => {
-      const image = await loadImageFromUrl(
-        muxThumbnailUrl({ playbackId, time, width: MUX_SUGGESTION_WIDTH }),
-      )
-      return {
-        time,
-        quality: analyzeFrameTrackability(image, image.naturalWidth, image.naturalHeight, aspect),
+      const thumbUrl = muxThumbnailUrl({ playbackId, time, width: MUX_SUGGESTION_WIDTH })
+      const localUrl = await loadLocalThumbnail(thumbUrl)
+      try {
+        const image = await loadImageFromUrl(localUrl || thumbUrl)
+        return {
+          time,
+          quality: analyzeFrameTrackability(image, image.naturalWidth, image.naturalHeight, aspect),
+        }
+      } finally {
+        if (localUrl) URL.revokeObjectURL(localUrl)
       }
     }),
   )
@@ -849,8 +902,10 @@ function App() {
     message: string
   } | null>(null)
   const [creating, setCreating] = useState(false)
+  const [projectQuery, setProjectQuery] = useState('')
 
-  const [uploading, setUploading] = useState(false)
+  const [uploadingId, setUploadingId] = useState('')
+  const uploading = Boolean(uploadingId)
   const [uploadProgress, setUploadProgress] = useState(0)
   const [sourceBusy, setSourceBusy] = useState(false)
   const [targetBusy, setTargetBusy] = useState(false)
@@ -870,6 +925,11 @@ function App() {
     cached: boolean
   } | null>(null)
   const previewCacheRequested = useRef('')
+  const hostCopyRequested = useRef('')
+  const [frameThumbSource, setFrameThumbSource] = useState<{
+    url: string
+    src: string
+  } | null>(null)
   const [copied, setCopied] = useState(false)
   const [copiedPreview, setCopiedPreview] = useState(false)
   const [patchState, setPatchState] = useState<
@@ -881,6 +941,11 @@ function App() {
     layout: null,
   })
   const [activeStep, setActiveStep] = useState<StepId>('video')
+  const [cacheList, setCacheList] = useState<{
+    supported: boolean
+    videos: CachedVideo[]
+  } | null>(null)
+  const [cacheBusy, setCacheBusy] = useState(false)
   const stepTabsRef = useRef<HTMLDivElement>(null)
   const scrollToTabsOnStepChange = useRef(false)
 
@@ -924,6 +989,9 @@ function App() {
   const videoReady = Boolean(
     experience && experience.video.status === 'ready' && experience.video.mp4Url,
   )
+  const videoSource = experience
+    ? videoSourceLabel(experience.video, Boolean(session?.videoHosting))
+    : null
   const enabled = Boolean(loaded && session?.user && session.database && session.storage)
 
   function updateExperience(updated: Experience) {
@@ -1118,6 +1186,53 @@ function App() {
     return () => window.clearInterval(timer)
   }, [experience?.id, experience?.video.status])
 
+  // The server copies a ready Mux video to R2 in the background. Ask once,
+  // then check the project until the copy appears, so the label changes
+  // without a reload. The studio never waits for the copy.
+  useEffect(() => {
+    if (!session?.videoHosting) return
+    if (!experience || experience.video.status !== 'ready') return
+    if (experience.video.provider !== 'mux' || experience.video.hosted) return
+    if (!experience.video.assetId) return
+    if (hostCopyRequested.current === experience.id) return
+    hostCopyRequested.current = experience.id
+    const id = experience.id
+    let stopped = false
+    void (async () => {
+      try {
+        await request<{ experience: Experience }>(`/api/experiences/${id}/video-status`)
+      } catch {
+        // Keep the Mux URL. The next project open tries the copy again.
+        hostCopyRequested.current = ''
+        return
+      }
+      for (let attempt = 0; attempt < 20 && !stopped; attempt++) {
+        await new Promise((resolve) => window.setTimeout(resolve, 3000))
+        if (stopped) return
+        try {
+          const result = await request<{ experience: Experience }>(`/api/experiences/${id}`)
+          if (result.experience.video.hosted) {
+            updateVideoFromPoll(result.experience)
+            return
+          }
+        } catch {
+          // Keep checking until the limit.
+        }
+      }
+      hostCopyRequested.current = ''
+    })()
+    return () => {
+      stopped = true
+    }
+  }, [
+    session?.videoHosting,
+    experience?.id,
+    experience?.video.status,
+    experience?.video.provider,
+    experience?.video.hosted,
+    experience?.video.assetId,
+  ])
+
   // Load the source image for the crop editor.
   const sourceUpdatedAt = experience?.source.updatedAt ?? null
   const sourceHasSource = experience?.source.hasSource ?? false
@@ -1214,7 +1329,7 @@ function App() {
     if (!previewKey || !previewMp4Url) return
     let live = true
     let objectUrl = ''
-    void lookupLocalVideo({ videoUrl: previewMp4Url }).then((cached) => {
+    void lookupLocalVideo({ videoUrl: previewMp4Url, title: experience?.title }).then((cached) => {
       if (!live) {
         if (cached) URL.revokeObjectURL(cached)
         return
@@ -1227,6 +1342,18 @@ function App() {
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
   }, [previewKey, previewMp4Url])
+
+  // Refresh the list of videos cached in this browser when the Downloads step opens.
+  useEffect(() => {
+    if (activeStep !== 'downloads') return
+    let live = true
+    void listCachedVideos().then((list) => {
+      if (live) setCacheList(list)
+    })
+    return () => {
+      live = false
+    }
+  }, [activeStep])
 
   // Keep the frame picker inside the current video.
   useEffect(() => {
@@ -1277,23 +1404,35 @@ function App() {
       setFrameSuggestions({ busy: false, failed: false, items: [] })
       return
     }
+    // Wait for the local video cache check, so a cached repeat view does not
+    // request thumbnails from Mux.
+    if (video.mp4Url && !previewReadySource) return
     const { playbackId, mp4Url } = video
     let live = true
     setFrameSuggestions({ busy: true, failed: false, items: [] })
     void (async () => {
       let scored: FrameSuggestion[] = []
-      if (playbackId) {
+      if (previewReadySource?.cached) {
+        // Repeat view: score frames in the local copy, with no Mux request.
         try {
-          scored = await scoreMuxFrames(playbackId, times, cardPhotoAspect)
+          scored = await scoreVideoFrames(previewReadySource.src, times, cardPhotoAspect, () => !live)
         } catch {
           scored = []
         }
-      }
-      if (live && !scored.length && mp4Url) {
-        try {
-          scored = await scoreVideoFrames(mp4Url, times, cardPhotoAspect, () => !live)
-        } catch {
-          scored = []
+      } else {
+        if (playbackId) {
+          try {
+            scored = await scoreMuxFrames(playbackId, times, cardPhotoAspect)
+          } catch {
+            scored = []
+          }
+        }
+        if (live && !scored.length && mp4Url) {
+          try {
+            scored = await scoreVideoFrames(mp4Url, times, cardPhotoAspect, () => !live)
+          } catch {
+            scored = []
+          }
         }
       }
       if (!live) return
@@ -1313,6 +1452,7 @@ function App() {
     experience?.video.mp4Url,
     experience?.video.duration,
     videoReady,
+    previewReadySource,
     cardPhotoAspect,
   ])
 
@@ -1597,7 +1737,7 @@ function App() {
       // Some phone formats hide metadata until upload. Mux checks it again.
     }
     if (!confirmReplace('video')) return
-    setUploading(true)
+    setUploadingId(experience.id)
     setUploadProgress(0)
     try {
       const start = await request<{ uploadUrl: string; experience: Experience }>(
@@ -1616,7 +1756,7 @@ function App() {
         message: e instanceof Error ? e.message : 'The video upload failed.',
       })
     } finally {
-      setUploading(false)
+      setUploadingId('')
     }
   }
 
@@ -1693,7 +1833,9 @@ function App() {
     setActionError(null)
     try {
       let dataUrl: string | undefined
-      if (!experience.video.playbackId) {
+      // Use the local video copy when it is cached, so the server does not
+      // fetch the 1600px frame from Mux again. Same for videos without Mux.
+      if (!experience.video.playbackId || previewReadySource?.cached) {
         const video = videoPreviewRef.current
         if (!video) throw new Error('Could not read that frame.')
         dataUrl = await captureVideoFrame(video, time)
@@ -1848,7 +1990,7 @@ function App() {
     if (!experience || deleting) return
     if (
       !window.confirm(
-        `Delete “${experience.title}”? This also deletes its video from Mux. This cannot be undone.`,
+        `Delete “${experience.title}”? This also deletes its stored video, the R2 copy, and its files. This cannot be undone.`,
       )
     ) {
       return
@@ -2047,6 +2189,53 @@ function App() {
     })
   }
 
+  // One file to send to a customer: QR code, still image, and card PNGs.
+  function downloadFilesBundle() {
+    if (!printOptions || !qrLive) return
+    void runDownload('bundle', async () => {
+      await withFullAssets(async (assets) => {
+        const landscape = assets.photo.width > assets.photo.height
+        const files: { name: string; data: Blob }[] = [
+          { name: 'qr-code-300dpi.png', data: await qrPngBlob(assets.qr) },
+          {
+            name: landscape ? 'still-4x3.png' : 'still-3x4.png',
+            data: await stillPngBlob(assets),
+          },
+        ]
+        if (printOptions.mode === 'together') {
+          files.push({
+            name: 'card-300dpi.png',
+            data: await canvasPngBlob(renderCardSide('single', printOptions, assets)),
+          })
+        } else {
+          files.push({
+            name: 'front-300dpi.png',
+            data: await canvasPngBlob(renderCardSide('front', printOptions, assets)),
+          })
+          files.push({
+            name: 'back-300dpi.png',
+            data: await canvasPngBlob(renderCardSide('back', printOptions, assets)),
+          })
+        }
+        const base =
+          (experience?.title || 'stillplay')
+            .replace(/[^a-zA-Z0-9_-]+/g, '-')
+            .replace(/^-+|-+$/g, '') || 'stillplay'
+        downloadBlob(await zipFiles(files), `${base}-print-files.zip`)
+      })
+    })
+  }
+
+  async function clearVideoCache() {
+    setCacheBusy(true)
+    try {
+      await clearCachedVideos()
+      setCacheList(await listCachedVideos())
+    } finally {
+      setCacheBusy(false)
+    }
+  }
+
   function downloadVideo() {
     const mp4Url = experience?.video.mp4Url
     if (!mp4Url) return
@@ -2104,6 +2293,18 @@ function App() {
     }, 'test')
   }
 
+  const projectFilter = projectQuery.trim().toLowerCase()
+  const visibleExperiences = projectFilter
+    ? experiences.filter((item) =>
+        `${item.title} ${item.slug || ''}`.toLowerCase().includes(projectFilter),
+      )
+    : experiences
+  const storedVideos = experiences.filter(
+    (item) =>
+      item.video.status === 'ready' && item.video.provider !== 'demo' && item.video.mp4Url,
+  )
+  const hostedVideos = storedVideos.filter((item) => item.video.hosted)
+
   const quality = experience?.target.meta?.quality ?? null
   const passActive = Boolean(session?.pass.active)
   const paywallOn = Boolean(session?.paywall)
@@ -2130,6 +2331,61 @@ function App() {
         width: 480,
       })
     : localFrameUrl
+  const frameThumbKey = frameThumbUrl || ''
+  const frameThumbFromMux = Boolean(experience?.video.playbackId)
+  const frameThumbResolved =
+    frameThumbSource && frameThumbSource.url === frameThumbKey ? frameThumbSource : null
+  // Use the thumbnail cache first. On a cached repeat view, never ask Mux for
+  // the image: take a frame from the local video, or skip the image.
+  useEffect(() => {
+    if (!frameThumbKey) return
+    let live = true
+    let objectUrl = ''
+    const controller = new AbortController()
+    const apply = (src: string) => {
+      if (live) setFrameThumbSource({ url: frameThumbKey, src })
+    }
+    void (async () => {
+      const local = await loadLocalThumbnail(frameThumbKey, { fetchOnMiss: false })
+      if (!live) {
+        if (local) URL.revokeObjectURL(local)
+        return
+      }
+      if (local) {
+        objectUrl = local
+        apply(local)
+        return
+      }
+      if (!frameThumbFromMux) {
+        apply(frameThumbKey)
+        return
+      }
+      // Wait for the local video cache check before any Mux request.
+      if (!previewReadySource) return
+      if (previewReadySource.cached) {
+        const video = videoPreviewRef.current
+        if (!video) return
+        try {
+          apply(await captureVideoFrame(video, framePreviewTime))
+        } catch {
+          // Skip the thumbnail. Do not fall back to a Mux request.
+        }
+        return
+      }
+      const fetched = await loadLocalThumbnail(frameThumbKey, { signal: controller.signal })
+      if (!live) {
+        if (fetched) URL.revokeObjectURL(fetched)
+        return
+      }
+      if (fetched) objectUrl = fetched
+      apply(fetched || frameThumbKey)
+    })()
+    return () => {
+      live = false
+      controller.abort()
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [frameThumbKey, frameThumbFromMux, previewReadySource, framePreviewTime])
 
   if (!loaded) {
     return (
@@ -2285,13 +2541,29 @@ function App() {
           <aside className="projects" aria-label="Projects">
             <div className="projects-head">
               <h2>Projects</h2>
-              <span>{experiences.length}</span>
+              <span>
+                {projectFilter
+                  ? `${visibleExperiences.length}/${experiences.length}`
+                  : experiences.length}
+              </span>
             </div>
+            {experiences.length > 0 && (
+              <input
+                className="project-search"
+                type="search"
+                aria-label="Search projects"
+                placeholder="Search projects"
+                value={projectQuery}
+                onChange={(event) => setProjectQuery(event.target.value)}
+              />
+            )}
             {!experiences.length ? (
               <p className="muted small">No projects yet. Create one to start.</p>
+            ) : !visibleExperiences.length ? (
+              <p className="muted small">No projects match.</p>
             ) : (
               <ul className="project-list">
-                {experiences.map((item) => (
+                {visibleExperiences.map((item) => (
                   <li key={item.id}>
                     <button
                       className={`project-item ${item.id === selectedId ? 'active' : ''}`}
@@ -2309,6 +2581,11 @@ function App() {
               </ul>
             )}
             <div className="projects-foot">
+              <p className="muted small">
+                {storedVideos.length} stored {storedVideos.length === 1 ? 'video' : 'videos'}
+                {session?.videoHosting ? ` · ${hostedVideos.length} on R2` : ''}. Delete a
+                project to remove its video.
+              </p>
               <p className="muted small">
                 One signed-in creator runs the studio. Viewers never sign in.
               </p>
@@ -2418,11 +2695,18 @@ function App() {
                         controls
                         playsInline
                         preload="metadata"
+                        onError={() => {
+                          if (!previewMp4Url || !previewReadySource?.cached) return
+                          const badSrc = previewReadySource.src
+                          void deleteCachedVideo(previewMp4Url)
+                          if (badSrc.startsWith('blob:')) URL.revokeObjectURL(badSrc)
+                          setPreviewSource({ key: previewKey, src: previewMp4Url, cached: false })
+                        }}
                         onPlay={() => {
                           if (!previewMp4Url || !previewReadySource || previewReadySource.cached) return
                           if (previewCacheRequested.current === previewMp4Url) return
                           previewCacheRequested.current = previewMp4Url
-                          void cacheVideo({ videoUrl: previewMp4Url })
+                          void cacheVideo({ videoUrl: previewMp4Url, title: experience?.title })
                         }}
                       />
                       <p className="muted small">
@@ -2435,7 +2719,7 @@ function App() {
                     </div>
                   )}
 
-                  {(experience.video.status === 'uploading' || uploading) && (
+                  {(experience.video.status === 'uploading' || uploadingId === experience.id) && (
                     <div className="status-box">
                       <strong>Uploading video…</strong>
                       <div className="progress" aria-label="Upload progress">
@@ -2551,10 +2835,10 @@ function App() {
                             onChange={(event) => setFrameTime(Number(event.target.value))}
                           />
                           <div className="frame-row">
-                            {frameThumbUrl && (
+                            {frameThumbResolved && (
                               <img
                                 className="frame-thumb"
-                                src={frameThumbUrl}
+                                src={frameThumbResolved.src}
                                 alt={`Frame at ${frameTime.toFixed(1)} seconds`}
                               />
                             )}
@@ -3297,6 +3581,20 @@ function App() {
                           </div>
                         </article>
                       </div>
+                      <div className="button-row">
+                        <button
+                          className="primary"
+                          onClick={downloadFilesBundle}
+                          disabled={Boolean(downloadBusy) || !qrLive}
+                        >
+                          {downloadBusy === 'bundle'
+                            ? 'Making files…'
+                            : 'Download all files (ZIP)'}
+                        </button>
+                        <span className="muted small">
+                          QR code, still image, and card PNGs in one file to send to a customer.
+                        </span>
+                      </div>
                       <details className="download-more">
                         <summary>More PNG options</summary>
                         <div className="download-more-body">
@@ -3364,6 +3662,13 @@ function App() {
                   {videoReady && experience.video.mp4Url && (
                     <div className="download-video">
                       <h3>Keep your video</h3>
+                      {videoSource && (
+                        <span
+                          className={`video-source${videoSource.hosted ? ' video-source-hosted' : ''}`}
+                        >
+                          {videoSource.text}
+                        </span>
+                      )}
                       <p className="muted small">
                         Save a 720p MP4 copy of your video. It plays in common video players and
                         stays yours, even if this project is deleted or your pass ends. This is a
@@ -3379,6 +3684,45 @@ function App() {
                       {stepError('videoDownload')}
                     </div>
                   )}
+                  <div className="cache-manager">
+                    <h3>Videos cached in this browser</h3>
+                    <p className="muted small">
+                      The AR view and the preview keep a copy of each played video in this
+                      browser, so repeat playback is faster and uses less data. The browser
+                      may remove copies by itself. Clear the cache to free space; the next
+                      play loads the video again.
+                    </p>
+                    {cacheList && !cacheList.supported && (
+                      <p className="muted small">This browser does not allow video caching.</p>
+                    )}
+                    {cacheList?.supported && cacheList.videos.length === 0 && (
+                      <p className="muted small">No videos are cached in this browser.</p>
+                    )}
+                    {cacheList && cacheList.videos.length > 0 && (
+                      <>
+                        <ul className="cache-list">
+                          {cacheList.videos.map((item) => (
+                            <li key={item.videoUrl}>
+                              <span>{cachedVideoLabel(item, experience)}</span>
+                              <span className="muted small">
+                                {formatBytes(item.size)}
+                                {item.lastUsedAt
+                                  ? ` · last used ${formatDate(item.lastUsedAt)}`
+                                  : ''}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                        <button
+                          className="secondary"
+                          onClick={() => void clearVideoCache()}
+                          disabled={cacheBusy}
+                        >
+                          {cacheBusy ? 'Clearing…' : 'Clear cached videos'}
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </section>
 
                 <section

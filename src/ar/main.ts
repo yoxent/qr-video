@@ -1,6 +1,8 @@
 import * as THREE from 'three'
 import {
   cacheVideo,
+  deleteCachedVideo,
+  isCacheableVideoUrl,
   lookupLocalVideo,
   targetKeyFor,
 } from '../browser/video-cache'
@@ -143,13 +145,21 @@ let engineErrorShown = false
 // Object URL for the locally cached copy of this target's video, when present.
 let localVideoUrl: string | null = null
 let cacheRequested = false
+// Remote URL in use. It starts as the main URL and switches to the Mux URL
+// when the main URL (the R2 copy) cannot load.
+let activeVideoUrl = ''
+let fallbackTried = false
 
 // Fill the local cache once playback actually starts, so a viewer who never
 // plays the video does not cause an extra Mux download.
 function cacheVideoAfterStart() {
   if (cacheRequested || localVideoUrl || !config) return
   cacheRequested = true
-  void cacheVideo({ videoUrl: config.mp4Url, targetKey: targetKeyFor(config) })
+  void cacheVideo({
+    videoUrl: activeVideoUrl || config.mp4Url,
+    targetKey: targetKeyFor(config),
+    title: config.title,
+  })
 }
 
 function setStatus(text: string) {
@@ -193,12 +203,56 @@ function openFallback() {
   } catch {
     // The normal video still works if the AR engine cannot stop cleanly.
   }
-  fallbackVideo.src = localVideoUrl || config.mp4Url
+  fallbackVideo.src = localVideoUrl || activeVideoUrl || config.mp4Url
   fallbackVideo.muted = false
   show(fallbackView, true)
   show(startOverlay, false)
   show(errorOverlay, false)
-  void fallbackVideo.play().catch(() => undefined)
+  void fallbackVideo.play().catch((error: unknown) => {
+    const name = error instanceof DOMException ? error.name : ''
+    // A blocked autoplay is not a bad file; only retry on a playback failure.
+    if (name === 'NotAllowedError' || name === 'AbortError') return
+    retryFallbackOnMux()
+  })
+}
+
+// Drop the bad local copy and switch the element to the Mux URL. Returns false
+// when the element was not using the local copy.
+async function dropLocalCopy(el: HTMLVideoElement): Promise<boolean> {
+  if (!config || !localVideoUrl || el.src !== localVideoUrl) return false
+  const badUrl = localVideoUrl
+  localVideoUrl = null
+  el.src = activeVideoUrl || config.mp4Url
+  el.load()
+  await deleteCachedVideo(activeVideoUrl || config.mp4Url)
+  URL.revokeObjectURL(badUrl)
+  return true
+}
+
+// Switch to the Mux URL when the main URL fails. Returns false when there is
+// no other URL to try.
+function useFallbackUrl(): boolean {
+  if (!config || fallbackTried) return false
+  const fallback = config.fallbackMp4Url || ''
+  if (!fallback || fallback === activeVideoUrl) return false
+  fallbackTried = true
+  activeVideoUrl = fallback
+  return true
+}
+
+function retryFallbackOnMux() {
+  if (!config) return
+  if (localVideoUrl && fallbackVideo.src === localVideoUrl) {
+    void dropLocalCopy(fallbackVideo).then((switched) => {
+      if (switched) void fallbackVideo.play().catch(() => undefined)
+    })
+    return
+  }
+  if (useFallbackUrl()) {
+    fallbackVideo.src = activeVideoUrl
+    fallbackVideo.load()
+    void fallbackVideo.play().catch(() => undefined)
+  }
 }
 
 function closeFallback() {
@@ -504,6 +558,20 @@ function wireVideo() {
     setStatus('Video finished')
   })
   video.addEventListener('error', () => {
+    const el = video
+    if (!el) return
+    if (localVideoUrl && el.src === localVideoUrl) {
+      void dropLocalCopy(el).then((switched) => {
+        if (switched && targetSeen) attemptPlay()
+      })
+      return
+    }
+    if (useFallbackUrl()) {
+      el.src = activeVideoUrl
+      el.load()
+      if (targetSeen) attemptPlay()
+      return
+    }
     showError(
       'Video could not load',
       'The video file did not load. Check your connection and try again.',
@@ -514,29 +582,38 @@ function wireVideo() {
 async function loadVideo(url: string): Promise<HTMLVideoElement> {
   const el = document.createElement('video')
   el.className = 'ar-video-source'
-  el.crossOrigin = 'anonymous'
+  // Only the cross-origin Mux URL needs CORS mode; the local blob copy does not.
+  const remote = isCacheableVideoUrl(url)
+  if (remote) el.crossOrigin = 'anonymous'
   el.playsInline = true
   el.muted = true
-  el.preload = 'auto'
+  // A Mux video loads only its metadata until playback starts, so the page
+  // does not download the file twice (once before the tap, once for play).
+  el.preload = remote ? 'metadata' : 'auto'
   el.setAttribute('playsinline', '')
   el.setAttribute('webkit-playsinline', '')
   el.src = url
   document.body.appendChild(el)
-  await new Promise<void>((resolve, reject) => {
-    const timer = window.setTimeout(() => reject(new Error('Video timed out.')), 20000)
-    const done = () => {
-      window.clearTimeout(timer)
-      resolve()
-    }
-    const fail = () => {
-      window.clearTimeout(timer)
-      reject(new Error('Video could not load.'))
-    }
-    if (el.readyState >= 1) return done()
-    el.addEventListener('loadedmetadata', done, { once: true })
-    el.addEventListener('error', fail, { once: true })
-  })
-  return el
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(() => reject(new Error('Video timed out.')), 20000)
+      const done = () => {
+        window.clearTimeout(timer)
+        resolve()
+      }
+      const fail = () => {
+        window.clearTimeout(timer)
+        reject(new Error('Video could not load.'))
+      }
+      if (el.readyState >= 1) return done()
+      el.addEventListener('loadedmetadata', done, { once: true })
+      el.addEventListener('error', fail, { once: true })
+    })
+    return el
+  } catch (error) {
+    el.remove()
+    throw error
+  }
 }
 
 async function boot() {
@@ -560,19 +637,27 @@ async function boot() {
     const response = await fetch(dataUrl, {
       headers: { Accept: 'application/json' },
     })
-    if (!response.ok) {
+    if (response.status === 404) {
       showUnavailable()
+      return
+    }
+    if (!response.ok) {
+      showError(
+        'Could not load this card',
+        'The server did not answer. Check your connection and try again.',
+      )
       return
     }
     const body = (await response.json()) as { experience?: PublicExperience }
     if (!body.experience) {
-      showUnavailable()
+      showError('Could not load this card', 'The card data was not valid. Reload the page.')
       return
     }
     config = body.experience
     if (scanFrame) scanFrame.style.aspectRatio = String(targetAspectOf(config))
   } catch {
-    showUnavailable()
+    // A network error does not mean the card is off. Let the viewer retry.
+    showError('Could not load this card', 'Check your internet connection and try again.')
     return
   }
 
@@ -586,20 +671,38 @@ async function boot() {
   startNote.textContent = 'Loading the video…'
 
   const activeConfig = config
+  activeVideoUrl = activeConfig.mp4Url
   localVideoUrl = await lookupLocalVideo({
     videoUrl: activeConfig.mp4Url,
     targetKey: targetKeyFor(activeConfig),
+    title: activeConfig.title,
   })
 
+  let videoEl: HTMLVideoElement | null = null
   try {
-    video = await loadVideo(localVideoUrl || activeConfig.mp4Url)
-    wireVideo()
-    video.addEventListener('playing', cacheVideoAfterStart, { once: true })
-    startButton.disabled = false
-    watchButton.disabled = false
-    watchButton.textContent = 'Watch video'
-    startNote.textContent = 'Allow camera access when your browser asks.'
+    videoEl = await loadVideo(localVideoUrl || activeVideoUrl)
   } catch {
+    if (localVideoUrl) {
+      // The local copy failed to load. Remove it and use the remote URL.
+      const badUrl = localVideoUrl
+      localVideoUrl = null
+      URL.revokeObjectURL(badUrl)
+      await deleteCachedVideo(activeVideoUrl)
+      try {
+        videoEl = await loadVideo(activeVideoUrl)
+      } catch {
+        videoEl = null
+      }
+    }
+  }
+  if (!videoEl && useFallbackUrl()) {
+    try {
+      videoEl = await loadVideo(activeVideoUrl)
+    } catch {
+      videoEl = null
+    }
+  }
+  if (!videoEl) {
     startButton.disabled = true
     watchButton.disabled = true
     startNote.textContent = 'The video could not load. Check your connection and reload.'
@@ -607,13 +710,22 @@ async function boot() {
       'Video could not load',
       'The video file did not load. Check your connection and try again.',
     )
+    return
   }
+  video = videoEl
+  wireVideo()
+  video.addEventListener('playing', cacheVideoAfterStart, { once: true })
+  startButton.disabled = false
+  watchButton.disabled = false
+  watchButton.textContent = 'Watch video'
+  startNote.textContent = 'Allow camera access when your browser asks.'
 }
 
 startButton.addEventListener('click', () => void startAR())
 watchButton.addEventListener('click', openFallback)
 fallbackButton.addEventListener('click', openFallback)
 fallbackVideo.addEventListener('playing', cacheVideoAfterStart, { once: true })
+fallbackVideo.addEventListener('error', retryFallbackOnMux)
 errorWatch.addEventListener('click', openFallback)
 errorReload.addEventListener('click', () => window.location.reload())
 fallbackClose.addEventListener('click', closeFallback)
@@ -638,12 +750,15 @@ soundButton.addEventListener('click', () => {
   if (!video.muted && targetSeen && video.paused && !video.ended) attemptPlay()
 })
 
-window.addEventListener('pagehide', () => {
+window.addEventListener('pagehide', (event) => {
   try {
     window.XR8?.stop?.()
   } catch {
     // Ignore cleanup errors.
   }
+  // Safari keeps the page in the back/forward cache; keep the blob URL alive
+  // so the restored page can still play the local copy.
+  if (event.persisted) return
   if (localVideoUrl) {
     URL.revokeObjectURL(localVideoUrl)
     localVideoUrl = null

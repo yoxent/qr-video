@@ -1,4 +1,5 @@
-import { createApp, type Authenticate } from './app'
+import type { ExecutionContext } from 'hono'
+import { createApp, type AppOptions, type Authenticate } from './app'
 import type { Env } from './auth'
 
 /**
@@ -6,11 +7,15 @@ import type { Env } from './auth'
  * entry. Better Auth routes serve themselves from `/api/auth/*` and handle
  * their own errors, so this catch covers only unexpected app failures.
  */
-export function createHandler(authenticate?: Authenticate) {
-  const app = createApp(authenticate)
-  return async (request: Request, env: Env): Promise<Response> => {
+export function createHandler(authenticate?: Authenticate, options?: AppOptions) {
+  const app = createApp(authenticate, options)
+  return async (
+    request: Request,
+    env: Env,
+    executionCtx?: ExecutionContext,
+  ): Promise<Response> => {
     try {
-      return await app.fetch(request, env)
+      return await app.fetch(request, env, executionCtx)
     } catch {
       return Response.json(
         { error: 'The app is unavailable. Please try again later.' },

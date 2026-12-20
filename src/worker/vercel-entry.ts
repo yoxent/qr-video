@@ -1,3 +1,4 @@
+import { waitUntil } from '@vercel/functions'
 import type { Authenticate } from './app'
 import type { Env } from './auth'
 import { createHandler } from './handler'
@@ -12,7 +13,13 @@ export function createVercelFunction(
   authenticate?: Authenticate,
   getEnv: () => Env = vercelEnv,
 ) {
-  const handle = createHandler(authenticate)
+  // waitUntil keeps a background task alive after the response is sent, so
+  // the R2 copy never makes a studio request wait.
+  const handle = createHandler(authenticate, {
+    background: (task) => {
+      waitUntil(task)
+    },
+  })
   return {
     fetch(request: Request): Promise<Response> {
       return handle(request, getEnv())

@@ -19,6 +19,7 @@ export type Session = {
   database: boolean
   storage: boolean
   mux: boolean
+  videoHosting: boolean
   billing: BillingMode
   paywall: boolean
   pass: PassState
@@ -79,6 +80,7 @@ export type Experience = {
     uploadId: string | null
     playbackId: string | null
     mp4Url: string | null
+    hosted: boolean
     duration: number | null
     width: number | null
     height: number | null
@@ -141,6 +143,7 @@ export type PublicExperience = {
   title: string
   caption: string
   mp4Url: string
+  fallbackMp4Url?: string
   videoWidth: number | null
   videoHeight: number | null
   fitMode: VideoFit

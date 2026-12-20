@@ -90,6 +90,7 @@ test('built api/index.js answers /api/session, /api/auth/*, and an owner route t
     database: false,
     storage: false,
     mux: false,
+    videoHosting: false,
     billing: 'off',
     paywall: false,
     pass: { active: false, expiresAt: null },

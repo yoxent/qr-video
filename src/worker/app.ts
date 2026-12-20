@@ -59,12 +59,17 @@ import {
   syncExperienceVideo,
   verifyMuxWebhook,
 } from './mux'
+import { copyVideoToHost, deleteHostedVideo, ownVideoConfigured } from './video-host'
 
 type AppContext = {
   Bindings: Env
   Variables: { user: CurrentUser; db: Database; files: FileStore }
 }
 export type Authenticate = (request: Request, env: Env) => Promise<CurrentUser | null>
+export type AppOptions = {
+  /** Keeps a background task alive after the response, for runtimes without an execution context. */
+  background?: (task: Promise<unknown>) => void
+}
 
 // Kept below Vercel's 4.5 MB function request limit after base64 encoding.
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024
@@ -79,6 +84,8 @@ const CHECKOUT_CLAIM_TTL_MS = 60 * 1000
 const CHECKOUT_CLAIM_PREFIX = 'claim:'
 const CHECKOUT_WAIT_ATTEMPTS = 20
 const CHECKOUT_WAIT_MS = 100
+// A claim older than this is treated as stale, so a crashed copy can be retried.
+const HOST_CLAIM_TTL_MS = 10 * 60 * 1000
 
 function decodeJpegDataUrl(value: unknown, maxBytes: number): Uint8Array | null {
   if (typeof value !== 'string' || !value.startsWith('data:image/jpeg;base64,')) return null
@@ -375,7 +382,9 @@ function publicExperienceFor(
     slug,
     title: row.title,
     caption: row.caption,
-    mp4Url: row.mp4_url || '',
+    mp4Url: row.video_hosted_url || row.mp4_url || '',
+    // Browsers try this URL when the R2 copy cannot load.
+    fallbackMp4Url: row.video_hosted_url && row.mp4_url ? row.mp4_url : '',
     videoWidth: row.video_width,
     videoHeight: row.video_height,
     fitMode: row.fit_mode as VideoFit,
@@ -389,8 +398,75 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
-export function createApp(authenticate: Authenticate = currentUser) {
+export function createApp(authenticate: Authenticate = currentUser, options: AppOptions = {}) {
   const app = new Hono<AppContext>()
+
+  // Runs work after the response is sent. Cloudflare passes an execution
+  // context to fetch; Vercel passes waitUntil through options.background.
+  function runInBackground(c: Context<AppContext>, task: Promise<unknown>): void {
+    if (options.background) {
+      options.background(task)
+      return
+    }
+    try {
+      c.executionCtx.waitUntil(task)
+    } catch {
+      // No execution context in this runtime. The task still runs detached.
+    }
+  }
+
+  // Copy a ready Mux MP4 to own storage in the background. The row keeps the
+  // Mux URL until the copy succeeds. A claim in the row stops two requests
+  // from copying the same video at the same time.
+  function startHostCopy(c: Context<AppContext>, db: Database, row: ExperienceRow): void {
+    if (!ownVideoConfigured(c.env)) return
+    if (row.video_provider !== 'mux' || row.video_status !== 'ready') return
+    if (!row.mp4_url || !row.mux_asset_id || row.video_hosted_url) return
+    const assetId = row.mux_asset_id
+    const sourceUrl = row.mp4_url
+    const claimedAt = Date.now()
+    const task = (async () => {
+      const claimed = await db.first<{ id: string }>(
+        `UPDATE experiences SET video_host_claimed_at = ?
+         WHERE id = ? AND mux_asset_id = ? AND video_hosted_url IS NULL
+           AND (video_host_claimed_at IS NULL OR video_host_claimed_at < ?)
+         RETURNING id`,
+        [claimedAt, row.id, assetId, claimedAt - HOST_CLAIM_TTL_MS],
+      )
+      if (!claimed) return
+      const hosted = await copyVideoToHost(c.env, { assetId, sourceUrl })
+      if (hosted) {
+        const saved = await db.first<{ id: string }>(
+          `UPDATE experiences
+           SET video_hosted_url = ?, video_host_claimed_at = NULL
+           WHERE id = ? AND mux_asset_id = ? AND mp4_url = ? AND video_hosted_url IS NULL
+             AND video_host_claimed_at = ?
+           RETURNING id`,
+          [hosted, row.id, assetId, sourceUrl, claimedAt],
+        )
+        // The project got a new video or was deleted while the copy ran.
+        // Remove the object so it does not stay in the bucket.
+        if (!saved) await deleteHostedVideo(c.env, assetId)
+        return
+      }
+      // Keep the Mux URL. The next status check or studio open tries again.
+      await db.run(
+        'UPDATE experiences SET video_host_claimed_at = NULL WHERE id = ? AND video_host_claimed_at = ?',
+        [row.id, claimedAt],
+      )
+    })().catch(async (error) => {
+      console.error('Video host copy failed', error instanceof Error ? error.message : error)
+      try {
+        await db.run(
+          'UPDATE experiences SET video_host_claimed_at = NULL WHERE id = ? AND video_host_claimed_at = ?',
+          [row.id, claimedAt],
+        )
+      } catch {
+        // The stale claim expires on its own.
+      }
+    })
+    runInBackground(c, task)
+  }
 
   app.get('/api/health', (c) => c.json({ ok: true }))
 
@@ -449,6 +525,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
       database: Boolean(c.env.DB),
       storage: Boolean(c.env.FILES),
       mux: muxConfigured(c.env),
+      videoHosting: ownVideoConfigured(c.env),
       billing: billingMode(c.req.raw, c.env),
       paywall: paywallEnabled(c.env),
       pass,
@@ -618,7 +695,10 @@ export function createApp(authenticate: Authenticate = currentUser) {
     if (!row && typeof data.asset_id === 'string') {
       row = await findExperienceByMuxAsset(c.env.DB, data.asset_id)
     }
-    if (row) await syncExperienceVideo(c.env, c.env.DB, row.id)
+    if (row) {
+      const synced = await syncExperienceVideo(c.env, c.env.DB, row.id)
+      if (synced) startHostCopy(c, c.env.DB, synced)
+    }
     return c.json({ ok: true })
   })
 
@@ -685,7 +765,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
     const rows = await c
       .get('db')
       .all<ExperienceRow>(
-        `SELECT ${EXPERIENCE_COLUMNS} FROM experiences WHERE owner_sub = ? ORDER BY updated_at DESC, id DESC LIMIT 100`,
+        `SELECT ${EXPERIENCE_COLUMNS} FROM experiences WHERE owner_sub = ? ORDER BY updated_at DESC, id DESC LIMIT 500`,
         [c.get('user').id],
       )
     return c.json({ experiences: rows.map((row) => experienceFor(c, row)) })
@@ -1146,12 +1226,14 @@ export function createApp(authenticate: Authenticate = currentUser) {
         )
       }
     }
+    await deleteHostedVideo(c.env, row.mux_asset_id ?? '')
     await c
       .get('db')
       .run(
         `UPDATE experiences
          SET video_provider = 'mux', video_status = 'uploading', video_error = NULL,
              mux_upload_id = ?, mux_asset_id = NULL, mux_playback_id = NULL, mp4_url = NULL,
+             video_hosted_url = NULL, video_host_claimed_at = NULL,
              video_duration = NULL, video_width = NULL, video_height = NULL, video_file_name = ?,
              source_kind = NULL, source_time = NULL, source_updated_at = NULL,
              target_meta = NULL, target_updated_at = NULL,
@@ -1188,13 +1270,15 @@ export function createApp(authenticate: Authenticate = currentUser) {
         )
       }
     }
+    await deleteHostedVideo(c.env, row.mux_asset_id ?? '')
     await c
       .get('db')
       .run(
         `UPDATE experiences
          SET video_provider = 'demo', video_status = 'ready', video_error = NULL,
              mux_upload_id = NULL, mux_asset_id = NULL, mux_playback_id = NULL,
-             mp4_url = ?, video_duration = ?, video_width = ?,
+             mp4_url = ?, video_hosted_url = NULL, video_host_claimed_at = NULL,
+             video_duration = ?, video_width = ?,
              video_height = ?, video_file_name = ?,
              source_kind = NULL, source_time = NULL, source_updated_at = NULL,
              target_meta = NULL, target_updated_at = NULL,
@@ -1225,6 +1309,9 @@ export function createApp(authenticate: Authenticate = currentUser) {
       row.video_provider === 'mux'
         ? await syncExperienceVideo(c.env, c.get('db'), row.id)
         : row
+    // Start the R2 copy after the response is sent. The response keeps the
+    // Mux URL until the copy succeeds.
+    if (synced) startHostCopy(c, c.get('db'), synced)
     return c.json({ experience: experienceFor(c, synced || row) })
   })
 
@@ -1473,6 +1560,7 @@ export function createApp(authenticate: Authenticate = currentUser) {
       c.get('files').delete(sourceKey(row.id)),
       c.get('files').delete(targetKey(row.id)),
     ])
+    await deleteHostedVideo(c.env, row.mux_asset_id ?? '')
     await c
       .get('db')
       .run('DELETE FROM experiences WHERE id = ? AND owner_sub = ?', [row.id, c.get('user').id])

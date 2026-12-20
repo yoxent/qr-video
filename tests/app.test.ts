@@ -60,10 +60,18 @@ afterAll(() => runtime.dispose())
 
 // This identity seam exists only in the app factory. The Worker entrypoint
 // never reads these test headers and always calls the real auth SDK.
-const app = createApp(async (request) => {
-  const id = request.headers.get('test-user')
-  return id ? { id } : null
-})
+const backgroundTasks: Promise<unknown>[] = []
+const app = createApp(
+  async (request) => {
+    const id = request.headers.get('test-user')
+    return id ? { id } : null
+  },
+  {
+    background: (task) => {
+      backgroundTasks.push(task)
+    },
+  },
+)
 const callIn = (
   targetEnv: Env,
   path: string,
@@ -100,6 +108,14 @@ const jpegBytes = new Uint8Array([
 const jpegDataUrl = `data:image/jpeg;base64,${Buffer.from(jpegBytes).toString('base64')}`
 const crop = { left: 0, top: 0, width: 300, height: 400, originalWidth: 300, originalHeight: 400 }
 const goodQuality: TargetQuality = { level: 'good', score: 82, reasons: [] }
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  const holder: { resolve: () => void } = { resolve: () => {} }
+  const promise = new Promise<void>((resolve) => {
+    holder.resolve = resolve
+  })
+  return { promise, resolve: () => holder.resolve() }
+}
 
 async function createExperience(user = 'alice', paid = true): Promise<Experience> {
   const response = await call('/api/experiences', user, 'POST', {})
@@ -671,6 +687,12 @@ test('Mux upload, frame picking, MP4 selection, and overlong and low-resolution 
   let uploadBody: any = null
   let deletedAsset: string | null = null
   let thumbnailUrl = ''
+  let hostedPuts = 0
+  const putStarted = deferred()
+  const putGate = deferred()
+  const hostedPut: { value: { url: string; headers: Headers; bytes: Uint8Array } | null } = {
+    value: null,
+  }
   const json = (data: unknown) =>
     new Response(JSON.stringify({ data }), {
       status: 200,
@@ -750,6 +772,23 @@ test('Mux upload, frame picking, MP4 selection, and overlong and low-resolution 
         headers: { 'Content-Type': 'image/jpeg' },
       })
     }
+    if (url === 'https://stream.mux.com/play-1/720p.mp4' && method === 'GET') {
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        headers: { 'Content-Type': 'video/mp4', 'Content-Length': '4' },
+      })
+    }
+    if (url.startsWith('https://acc.r2.cloudflarestorage.com/') && method === 'PUT') {
+      hostedPuts += 1
+      hostedPut.value = {
+        url,
+        headers: new Headers(init?.headers),
+        bytes: new Uint8Array(await new Response(init?.body as BodyInit).arrayBuffer()),
+      }
+      putStarted.resolve()
+      await putGate.promise
+      return new Response(null, { status: 200 })
+    }
     throw new Error(`Unexpected fetch ${method} ${url}`)
   }) as typeof fetch
 
@@ -795,6 +834,44 @@ test('Mux upload, frame picking, MP4 selection, and overlong and low-resolution 
       width: 1080,
       height: 1920,
       playbackId: 'play-1',
+    })
+
+    // With R2 settings, the status check returns at once with the Mux URL and
+    // copies the MP4 to R2 in the background. The studio never waits.
+    const hostedEnv: Env = {
+      ...muxEnv,
+      R2_ACCOUNT_ID: 'acc',
+      R2_ACCESS_KEY_ID: 'key-id',
+      R2_SECRET_ACCESS_KEY: 'secret-key',
+      R2_BUCKET: 'bucket',
+      R2_PUBLIC_BASE_URL: 'https://video.example.test',
+    }
+    backgroundTasks.length = 0
+    const hostedResponse = await callIn(hostedEnv, `/api/experiences/${id}/video-status`, 'alice')
+    expect(hostedResponse.status).toBe(200)
+    const hostedExperience = ((await hostedResponse.json()) as { experience: Experience }).experience
+    expect(hostedExperience.video).toMatchObject({
+      status: 'ready',
+      hosted: false,
+      mp4Url: 'https://stream.mux.com/play-1/720p.mp4',
+    })
+    await putStarted.promise
+    // A second status check while the copy runs does not start a second copy.
+    const again = await callIn(hostedEnv, `/api/experiences/${id}/video-status`, 'alice')
+    expect(again.status).toBe(200)
+    putGate.resolve()
+    await Promise.all(backgroundTasks.splice(0))
+    expect(hostedPuts).toBe(1)
+    const put = hostedPut.value as { url: string; headers: Headers; bytes: Uint8Array } | null
+    expect(put?.url).toBe('https://acc.r2.cloudflarestorage.com/bucket/videos/asset-1.mp4')
+    expect(put?.headers.get('authorization')).toContain('AWS4-HMAC-SHA256 Credential=key-id/')
+    expect(put?.headers.get('x-amz-content-sha256')).toBe('UNSIGNED-PAYLOAD')
+    expect([...(put?.bytes ?? [])]).toEqual([1, 2, 3, 4])
+    const hostedAfter = await callIn(muxEnv, `/api/experiences/${id}`, 'alice')
+    const hostedAfterBody = ((await hostedAfter.json()) as { experience: Experience }).experience
+    expect(hostedAfterBody.video).toMatchObject({
+      hosted: true,
+      mp4Url: 'https://video.example.test/videos/asset-1.mp4',
     })
 
     const frame = await callIn(muxEnv, `/api/experiences/${id}/source`, 'alice', 'POST', {

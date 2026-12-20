@@ -32,6 +32,8 @@ const schema = [
     mux_upload_id TEXT,
     mux_playback_id TEXT,
     mp4_url TEXT,
+    video_hosted_url TEXT,
+    video_host_claimed_at DOUBLE PRECISION,
     video_duration REAL,
     video_width INTEGER,
     video_height INTEGER,
@@ -126,6 +128,20 @@ async function ensurePreviewTokenColumn(db: Database) {
   }
 }
 
+async function ensureVideoHostColumns(db: Database) {
+  for (const sql of [
+    'ALTER TABLE experiences ADD COLUMN video_hosted_url TEXT',
+    'ALTER TABLE experiences ADD COLUMN video_host_claimed_at DOUBLE PRECISION',
+  ]) {
+    try {
+      await db.run(sql)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (!/duplicate column|already exists/i.test(message)) throw error
+    }
+  }
+}
+
 async function ensurePaymentColumns(db: Database) {
   for (const sql of [
     "ALTER TABLE experiences ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'unpaid'",
@@ -156,6 +172,7 @@ export function ensureSchema(db: Database): Promise<void> {
     pending = (async () => {
       for (const sql of schema) await db.run(sql)
       await ensurePreviewTokenColumn(db)
+      await ensureVideoHostColumns(db)
       await ensurePaymentColumns(db)
       await db.run(
         'CREATE UNIQUE INDEX IF NOT EXISTS experiences_preview_token ON experiences(preview_token)',
@@ -208,6 +225,7 @@ export type ExperienceRow = {
   mux_upload_id: string | null
   mux_playback_id: string | null
   mp4_url: string | null
+  video_hosted_url: string | null
   video_duration: number | null
   video_width: number | null
   video_height: number | null
@@ -238,7 +256,7 @@ export type ExperienceRow = {
 }
 
 export const EXPERIENCE_COLUMNS =
-  'id, owner_sub, title, status, slug, preview_token, video_status, video_error, video_provider, mux_asset_id, mux_upload_id, mux_playback_id, mp4_url, video_duration, video_width, video_height, video_file_name, source_kind, source_time, source_updated_at, target_meta, target_updated_at, layout_mode, card_size, theme, border_style, border_color, caption, fit_mode, payment_status, payment_id, checkout_session_id, checkout_url, checkout_started_at, revocation_reason, paid_at, suspended_for_billing, pass_published, created_at, updated_at'
+  'id, owner_sub, title, status, slug, preview_token, video_status, video_error, video_provider, mux_asset_id, mux_upload_id, mux_playback_id, mp4_url, video_hosted_url, video_duration, video_width, video_height, video_file_name, source_kind, source_time, source_updated_at, target_meta, target_updated_at, layout_mode, card_size, theme, border_style, border_color, caption, fit_mode, payment_status, payment_id, checkout_session_id, checkout_url, checkout_started_at, revocation_reason, paid_at, suspended_for_billing, pass_published, created_at, updated_at'
 
 export function parseTargetMeta(raw: string | null): TargetMeta | null {
   if (!raw) return null
@@ -271,7 +289,8 @@ export function mapExperience(row: ExperienceRow, baseUrl: string): Experience {
       assetId: row.mux_asset_id,
       uploadId: row.mux_upload_id,
       playbackId: row.mux_playback_id,
-      mp4Url: row.mp4_url,
+      mp4Url: row.video_hosted_url || row.mp4_url,
+      hosted: Boolean(row.video_hosted_url),
       duration: row.video_duration,
       width: row.video_width,
       height: row.video_height,

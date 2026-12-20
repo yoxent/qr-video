@@ -1,3 +1,6 @@
+// src/worker/vercel-entry.ts
+import { waitUntil } from "@vercel/functions";
+
 // src/worker/app.ts
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -525,6 +528,8 @@ var schema = [
     mux_upload_id TEXT,
     mux_playback_id TEXT,
     mp4_url TEXT,
+    video_hosted_url TEXT,
+    video_host_claimed_at DOUBLE PRECISION,
     video_duration REAL,
     video_width INTEGER,
     video_height INTEGER,
@@ -611,6 +616,20 @@ async function ensurePreviewTokenColumn(db) {
       throw error;
   }
 }
+async function ensureVideoHostColumns(db) {
+  for (const sql of [
+    "ALTER TABLE experiences ADD COLUMN video_hosted_url TEXT",
+    "ALTER TABLE experiences ADD COLUMN video_host_claimed_at DOUBLE PRECISION"
+  ]) {
+    try {
+      await db.run(sql);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/duplicate column|already exists/i.test(message))
+        throw error;
+    }
+  }
+}
 async function ensurePaymentColumns(db) {
   for (const sql of [
     "ALTER TABLE experiences ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'unpaid'",
@@ -642,6 +661,7 @@ function ensureSchema(db) {
       for (const sql of schema)
         await db.run(sql);
       await ensurePreviewTokenColumn(db);
+      await ensureVideoHostColumns(db);
       await ensurePaymentColumns(db);
       await db.run("CREATE UNIQUE INDEX IF NOT EXISTS experiences_preview_token ON experiences(preview_token)");
       await db.run("UPDATE experiences SET payment_status = 'paid', paid_at = COALESCE(paid_at, updated_at) WHERE slug IS NOT NULL AND payment_status = 'unpaid' AND pass_published = 0 AND suspended_for_billing = 0");
@@ -653,7 +673,7 @@ function ensureSchema(db) {
   }
   return pending;
 }
-var EXPERIENCE_COLUMNS = "id, owner_sub, title, status, slug, preview_token, video_status, video_error, video_provider, mux_asset_id, mux_upload_id, mux_playback_id, mp4_url, video_duration, video_width, video_height, video_file_name, source_kind, source_time, source_updated_at, target_meta, target_updated_at, layout_mode, card_size, theme, border_style, border_color, caption, fit_mode, payment_status, payment_id, checkout_session_id, checkout_url, checkout_started_at, revocation_reason, paid_at, suspended_for_billing, pass_published, created_at, updated_at";
+var EXPERIENCE_COLUMNS = "id, owner_sub, title, status, slug, preview_token, video_status, video_error, video_provider, mux_asset_id, mux_upload_id, mux_playback_id, mp4_url, video_hosted_url, video_duration, video_width, video_height, video_file_name, source_kind, source_time, source_updated_at, target_meta, target_updated_at, layout_mode, card_size, theme, border_style, border_color, caption, fit_mode, payment_status, payment_id, checkout_session_id, checkout_url, checkout_started_at, revocation_reason, paid_at, suspended_for_billing, pass_published, created_at, updated_at";
 function parseTargetMeta(raw) {
   if (!raw)
     return null;
@@ -682,7 +702,8 @@ function mapExperience(row, baseUrl) {
       assetId: row.mux_asset_id,
       uploadId: row.mux_upload_id,
       playbackId: row.mux_playback_id,
-      mp4Url: row.mp4_url,
+      mp4Url: row.video_hosted_url || row.mp4_url,
+      hosted: Boolean(row.video_hosted_url),
       duration: row.video_duration,
       width: row.video_width,
       height: row.video_height,
@@ -1061,7 +1082,8 @@ async function syncExperienceVideo(env, db, experienceId) {
     }
     await db.run(`UPDATE experiences
        SET video_status = 'rejected', video_error = ?, mux_asset_id = NULL,
-           mux_playback_id = NULL, mp4_url = NULL, video_duration = ?,
+           mux_playback_id = NULL, mp4_url = NULL, video_hosted_url = NULL,
+           video_host_claimed_at = NULL, video_duration = ?,
            status = CASE WHEN status = 'published' THEN 'draft' ELSE status END, updated_at = ?
        WHERE id = ?`, ["Videos must be 3 minutes or shorter. This video was removed.", duration, now, row.id]);
     return getExperienceRow(db, row.id);
@@ -1123,6 +1145,138 @@ async function verifyMuxWebhook(secret, rawBody, header) {
   return diff === 0;
 }
 
+// src/worker/video-host.ts
+var R2_REGION = "auto";
+var R2_SERVICE = "s3";
+var UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD";
+var MAX_VIDEO_BYTES = 500 * 1024 * 1024;
+var encoder = new TextEncoder;
+function valueOf(value) {
+  return value?.trim() || "";
+}
+function publicBase(env) {
+  const raw = valueOf(env.R2_PUBLIC_BASE_URL);
+  if (!raw)
+    return "";
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "https:" && url.protocol !== "http:")
+      return "";
+    return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return "";
+  }
+}
+function ownVideoConfigured(env) {
+  return Boolean(valueOf(env.R2_ACCOUNT_ID) && valueOf(env.R2_ACCESS_KEY_ID) && valueOf(env.R2_SECRET_ACCESS_KEY) && valueOf(env.R2_BUCKET) && publicBase(env));
+}
+function ownVideoKey(assetId) {
+  const safe = assetId.replace(/[^A-Za-z0-9_-]/g, "");
+  return safe ? `videos/${safe}.mp4` : "";
+}
+function objectUrl(env, key) {
+  const bucket = encodeURIComponent(valueOf(env.R2_BUCKET));
+  return `https://${valueOf(env.R2_ACCOUNT_ID)}.r2.cloudflarestorage.com/${bucket}/${key}`;
+}
+function toHex2(bytes) {
+  return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function sha256Hex(value) {
+  return toHex2(await crypto.subtle.digest("SHA-256", encoder.encode(value)));
+}
+async function hmacSha2562(key, value) {
+  const cryptoKey = await crypto.subtle.importKey("raw", new Uint8Array(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return crypto.subtle.sign("HMAC", cryptoKey, encoder.encode(value));
+}
+async function signedHeaders(env, method, url, payloadHash) {
+  const amzDate = new Date().toISOString().replace(/[:-]|\.\d{3}/g, "");
+  const date = amzDate.slice(0, 8);
+  const host = new URL(url).host;
+  const canonicalUri = new URL(url).pathname;
+  const signedNames = "host;x-amz-content-sha256;x-amz-date";
+  const canonicalRequest = [
+    method,
+    canonicalUri,
+    "",
+    `host:${host}`,
+    `x-amz-content-sha256:${payloadHash}`,
+    `x-amz-date:${amzDate}`,
+    "",
+    signedNames,
+    payloadHash
+  ].join(`
+`);
+  const scope = `${date}/${R2_REGION}/${R2_SERVICE}/aws4_request`;
+  const stringToSign = [
+    "AWS4-HMAC-SHA256",
+    amzDate,
+    scope,
+    await sha256Hex(canonicalRequest)
+  ].join(`
+`);
+  const kDate = await hmacSha2562(encoder.encode(`AWS4${valueOf(env.R2_SECRET_ACCESS_KEY)}`).buffer, date);
+  const kRegion = await hmacSha2562(kDate, R2_REGION);
+  const kService = await hmacSha2562(kRegion, R2_SERVICE);
+  const kSigning = await hmacSha2562(kService, "aws4_request");
+  const signature = toHex2(await hmacSha2562(kSigning, stringToSign));
+  return {
+    "x-amz-date": amzDate,
+    "x-amz-content-sha256": payloadHash,
+    Authorization: `AWS4-HMAC-SHA256 Credential=${valueOf(env.R2_ACCESS_KEY_ID)}/${scope}, ` + `SignedHeaders=${signedNames}, Signature=${signature}`
+  };
+}
+async function copyVideoToHost(env, options) {
+  if (!ownVideoConfigured(env))
+    return null;
+  const key = ownVideoKey(options.assetId);
+  if (!key)
+    return null;
+  try {
+    const source = await fetch(options.sourceUrl);
+    if (!source.ok || !source.body)
+      return null;
+    const declared = Number(source.headers.get("content-length") || 0);
+    if (declared > MAX_VIDEO_BYTES)
+      return null;
+    const url = objectUrl(env, key);
+    const headers = await signedHeaders(env, "PUT", url, UNSIGNED_PAYLOAD);
+    const init = {
+      method: "PUT",
+      headers: {
+        ...headers,
+        "Content-Type": "video/mp4",
+        "Cache-Control": "public, max-age=31536000, immutable",
+        ...declared > 0 ? { "Content-Length": String(declared) } : {}
+      }
+    };
+    if (declared > 0) {
+      init.body = source.body;
+      init.duplex = "half";
+    } else {
+      const bytes = await source.arrayBuffer();
+      if (!bytes.byteLength || bytes.byteLength > MAX_VIDEO_BYTES)
+        return null;
+      init.body = bytes;
+    }
+    const result = await fetch(url, init);
+    return result.ok ? `${publicBase(env)}/${key}` : null;
+  } catch {
+    return null;
+  }
+}
+async function deleteHostedVideo(env, assetId) {
+  if (!ownVideoConfigured(env))
+    return;
+  const key = ownVideoKey(assetId);
+  if (!key)
+    return;
+  try {
+    const url = objectUrl(env, key);
+    const headers = await signedHeaders(env, "DELETE", url, UNSIGNED_PAYLOAD);
+    await fetch(url, { method: "DELETE", headers });
+  } catch {}
+}
+
 // src/worker/app.ts
 var MAX_IMAGE_BYTES = 3 * 1024 * 1024;
 var MAX_TARGET_BYTES = 1.5 * 1024 * 1024;
@@ -1133,6 +1287,7 @@ var CHECKOUT_CLAIM_TTL_MS = 60 * 1000;
 var CHECKOUT_CLAIM_PREFIX = "claim:";
 var CHECKOUT_WAIT_ATTEMPTS = 20;
 var CHECKOUT_WAIT_MS = 100;
+var HOST_CLAIM_TTL_MS = 10 * 60 * 1000;
 function decodeJpegDataUrl(value, maxBytes) {
   if (typeof value !== "string" || !value.startsWith("data:image/jpeg;base64,"))
     return null;
@@ -1336,7 +1491,8 @@ function publicExperienceFor(row, meta, slug, baseUrl, targetImagePath) {
     slug,
     title: row.title,
     caption: row.caption,
-    mp4Url: row.mp4_url || "",
+    mp4Url: row.video_hosted_url || row.mp4_url || "",
+    fallbackMp4Url: row.video_hosted_url && row.mp4_url ? row.mp4_url : "",
     videoWidth: row.video_width,
     videoHeight: row.video_height,
     fitMode: row.fit_mode,
@@ -1347,8 +1503,54 @@ function publicExperienceFor(row, meta, slug, baseUrl, targetImagePath) {
 function isRecord2(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
-function createApp(authenticate = currentUser) {
+function createApp(authenticate = currentUser, options = {}) {
   const app = new Hono;
+  function runInBackground(c, task) {
+    if (options.background) {
+      options.background(task);
+      return;
+    }
+    try {
+      c.executionCtx.waitUntil(task);
+    } catch {}
+  }
+  function startHostCopy(c, db, row) {
+    if (!ownVideoConfigured(c.env))
+      return;
+    if (row.video_provider !== "mux" || row.video_status !== "ready")
+      return;
+    if (!row.mp4_url || !row.mux_asset_id || row.video_hosted_url)
+      return;
+    const assetId = row.mux_asset_id;
+    const sourceUrl = row.mp4_url;
+    const claimedAt = Date.now();
+    const task = (async () => {
+      const claimed = await db.first(`UPDATE experiences SET video_host_claimed_at = ?
+         WHERE id = ? AND mux_asset_id = ? AND video_hosted_url IS NULL
+           AND (video_host_claimed_at IS NULL OR video_host_claimed_at < ?)
+         RETURNING id`, [claimedAt, row.id, assetId, claimedAt - HOST_CLAIM_TTL_MS]);
+      if (!claimed)
+        return;
+      const hosted = await copyVideoToHost(c.env, { assetId, sourceUrl });
+      if (hosted) {
+        const saved = await db.first(`UPDATE experiences
+           SET video_hosted_url = ?, video_host_claimed_at = NULL
+           WHERE id = ? AND mux_asset_id = ? AND mp4_url = ? AND video_hosted_url IS NULL
+             AND video_host_claimed_at = ?
+           RETURNING id`, [hosted, row.id, assetId, sourceUrl, claimedAt]);
+        if (!saved)
+          await deleteHostedVideo(c.env, assetId);
+        return;
+      }
+      await db.run("UPDATE experiences SET video_host_claimed_at = NULL WHERE id = ? AND video_host_claimed_at = ?", [row.id, claimedAt]);
+    })().catch(async (error) => {
+      console.error("Video host copy failed", error instanceof Error ? error.message : error);
+      try {
+        await db.run("UPDATE experiences SET video_host_claimed_at = NULL WHERE id = ? AND video_host_claimed_at = ?", [row.id, claimedAt]);
+      } catch {}
+    });
+    runInBackground(c, task);
+  }
   app.get("/api/health", (c) => c.json({ ok: true }));
   app.use("/api/*", async (c, next) => {
     c.header("Cache-Control", "private, no-store");
@@ -1401,6 +1603,7 @@ function createApp(authenticate = currentUser) {
       database: Boolean(c.env.DB),
       storage: Boolean(c.env.FILES),
       mux: muxConfigured(c.env),
+      videoHosting: ownVideoConfigured(c.env),
       billing: billingMode(c.req.raw, c.env),
       paywall: paywallEnabled(c.env),
       pass,
@@ -1545,8 +1748,11 @@ function createApp(authenticate = currentUser) {
     if (!row && typeof data.asset_id === "string") {
       row = await findExperienceByMuxAsset(c.env.DB, data.asset_id);
     }
-    if (row)
-      await syncExperienceVideo(c.env, c.env.DB, row.id);
+    if (row) {
+      const synced = await syncExperienceVideo(c.env, c.env.DB, row.id);
+      if (synced)
+        startHostCopy(c, c.env.DB, synced);
+    }
     return c.json({ ok: true });
   });
   app.post("/api/webhooks/dodo", async (c) => {
@@ -1601,7 +1807,7 @@ function createApp(authenticate = currentUser) {
   app.use("/api/experiences", limitMiddleware);
   app.use("/api/experiences/*", limitMiddleware);
   app.get("/api/experiences", async (c) => {
-    const rows = await c.get("db").all(`SELECT ${EXPERIENCE_COLUMNS} FROM experiences WHERE owner_sub = ? ORDER BY updated_at DESC, id DESC LIMIT 100`, [c.get("user").id]);
+    const rows = await c.get("db").all(`SELECT ${EXPERIENCE_COLUMNS} FROM experiences WHERE owner_sub = ? ORDER BY updated_at DESC, id DESC LIMIT 500`, [c.get("user").id]);
     return c.json({ experiences: rows.map((row) => experienceFor(c, row)) });
   });
   app.post("/api/experiences", async (c) => {
@@ -1985,9 +2191,11 @@ function createApp(authenticate = currentUser) {
         }, 502);
       }
     }
+    await deleteHostedVideo(c.env, row.mux_asset_id ?? "");
     await c.get("db").run(`UPDATE experiences
          SET video_provider = 'mux', video_status = 'uploading', video_error = NULL,
              mux_upload_id = ?, mux_asset_id = NULL, mux_playback_id = NULL, mp4_url = NULL,
+             video_hosted_url = NULL, video_host_claimed_at = NULL,
              video_duration = NULL, video_width = NULL, video_height = NULL, video_file_name = ?,
              source_kind = NULL, source_time = NULL, source_updated_at = NULL,
              target_meta = NULL, target_updated_at = NULL,
@@ -2018,10 +2226,12 @@ function createApp(authenticate = currentUser) {
         }, 502);
       }
     }
+    await deleteHostedVideo(c.env, row.mux_asset_id ?? "");
     await c.get("db").run(`UPDATE experiences
          SET video_provider = 'demo', video_status = 'ready', video_error = NULL,
              mux_upload_id = NULL, mux_asset_id = NULL, mux_playback_id = NULL,
-             mp4_url = ?, video_duration = ?, video_width = ?,
+             mp4_url = ?, video_hosted_url = NULL, video_host_claimed_at = NULL,
+             video_duration = ?, video_width = ?,
              video_height = ?, video_file_name = ?,
              source_kind = NULL, source_time = NULL, source_updated_at = NULL,
              target_meta = NULL, target_updated_at = NULL,
@@ -2047,6 +2257,8 @@ function createApp(authenticate = currentUser) {
     if (!row)
       return c.json({ error: "Project not found." }, 404);
     const synced = row.video_provider === "mux" ? await syncExperienceVideo(c.env, c.get("db"), row.id) : row;
+    if (synced)
+      startHostCopy(c, c.get("db"), synced);
     return c.json({ experience: experienceFor(c, synced || row) });
   });
   app.post("/api/experiences/:id/source", async (c) => {
@@ -2249,6 +2461,7 @@ function createApp(authenticate = currentUser) {
       c.get("files").delete(sourceKey(row.id)),
       c.get("files").delete(targetKey(row.id))
     ]);
+    await deleteHostedVideo(c.env, row.mux_asset_id ?? "");
     await c.get("db").run("DELETE FROM experiences WHERE id = ? AND owner_sub = ?", [row.id, c.get("user").id]);
     return c.json({ ok: true });
   });
@@ -2261,11 +2474,11 @@ function createApp(authenticate = currentUser) {
 }
 
 // src/worker/handler.ts
-function createHandler(authenticate) {
-  const app = createApp(authenticate);
-  return async (request, env) => {
+function createHandler(authenticate, options) {
+  const app = createApp(authenticate, options);
+  return async (request, env, executionCtx) => {
     try {
-      return await app.fetch(request, env);
+      return await app.fetch(request, env, executionCtx);
     } catch {
       return Response.json({ error: "The app is unavailable. Please try again later." }, {
         status: 503,
@@ -2426,6 +2639,11 @@ function envFromValues(values, createClient = neonClient) {
     MUX_TOKEN_ID: values.MUX_TOKEN_ID,
     MUX_TOKEN_SECRET: values.MUX_TOKEN_SECRET,
     MUX_WEBHOOK_SECRET: values.MUX_WEBHOOK_SECRET,
+    R2_ACCOUNT_ID: values.R2_ACCOUNT_ID?.trim(),
+    R2_ACCESS_KEY_ID: values.R2_ACCESS_KEY_ID?.trim(),
+    R2_SECRET_ACCESS_KEY: values.R2_SECRET_ACCESS_KEY?.trim(),
+    R2_BUCKET: values.R2_BUCKET?.trim(),
+    R2_PUBLIC_BASE_URL: values.R2_PUBLIC_BASE_URL?.trim(),
     DODO_API_KEY: values.DODO_API_KEY?.trim(),
     DODO_PRODUCT_ID: values.DODO_PRODUCT_ID?.trim(),
     DODO_PASS_1M_PRODUCT_ID: values.DODO_PASS_1M_PRODUCT_ID?.trim(),
@@ -2466,7 +2684,11 @@ function vercelEnv() {
 
 // src/worker/vercel-entry.ts
 function createVercelFunction(authenticate, getEnv = vercelEnv) {
-  const handle = createHandler(authenticate);
+  const handle = createHandler(authenticate, {
+    background: (task) => {
+      waitUntil(task);
+    }
+  });
   return {
     fetch(request) {
       return handle(request, getEnv());

@@ -279,7 +279,8 @@ export async function syncExperienceVideo(
     await db.run(
       `UPDATE experiences
        SET video_status = 'rejected', video_error = ?, mux_asset_id = NULL,
-           mux_playback_id = NULL, mp4_url = NULL, video_duration = ?,
+           mux_playback_id = NULL, mp4_url = NULL, video_hosted_url = NULL,
+           video_host_claimed_at = NULL, video_duration = ?,
            status = CASE WHEN status = 'published' THEN 'draft' ELSE status END, updated_at = ?
        WHERE id = ?`,
       ['Videos must be 3 minutes or shorter. This video was removed.', duration, now, row.id],

@@ -40,6 +40,11 @@ export type Env = {
   MUX_TOKEN_ID?: string
   MUX_TOKEN_SECRET?: string
   MUX_WEBHOOK_SECRET?: string
+  R2_ACCOUNT_ID?: string
+  R2_ACCESS_KEY_ID?: string
+  R2_SECRET_ACCESS_KEY?: string
+  R2_BUCKET?: string
+  R2_PUBLIC_BASE_URL?: string
   DODO_API_KEY?: string
   DODO_PRODUCT_ID?: string
   DODO_PASS_1M_PRODUCT_ID?: string
